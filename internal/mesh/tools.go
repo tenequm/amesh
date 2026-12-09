@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"regexp"
@@ -287,11 +288,14 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 		b.linkReply(d, receiver.MeshKey(), s.MeshKey(), ctx.Value(fallbackReply{}) == nil)
 	}
 	queued := false
-	if err == nil {
-		if receiver.Codex {
-			queued, err = b.writeThread(ctx, receiver, d)
-		} else {
-			err = b.relays.Write(ctx, d)
+	switch {
+	case err != nil:
+		slog.Warn("message delivery failed", "to", target.address, "error", err)
+	case receiver.Codex:
+		queued, err = b.writeThread(ctx, receiver, d)
+	default:
+		if err = b.relays.Write(ctx, d); err != nil {
+			slog.Warn("message delivery failed", "to", target.address, "error", err)
 		}
 	}
 	note := "Sent. A reply, if any, arrives later as a message from " + target.address + "."

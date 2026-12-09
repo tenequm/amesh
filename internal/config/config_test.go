@@ -20,7 +20,7 @@ func flags(t *testing.T, args ...string) *Flags {
 
 func cleanEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
+	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_CODEX_BIN", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
@@ -78,6 +78,26 @@ func TestCodexHomes(t *testing.T) {
 	check([]string{"/three"}, "-codex-homes", "/three")
 }
 
+func TestCodexBin(t *testing.T) {
+	cleanEnv(t)
+	t.Setenv("HOME", "/home/test")
+	check := func(want string, args ...string) {
+		t.Helper()
+		c, err := flags(t, args...).Resolve()
+		if err != nil || c.CodexBin != want {
+			t.Fatalf("bin = %q, want %q: %v", c.CodexBin, want, err)
+		}
+	}
+	check("codex")
+	t.Setenv("AMESH_CODEX_BIN", "~/bin/codex")
+	check("/home/test/bin/codex")
+	check("/opt/codex/bin/codex", "-codex-bin", "/opt/codex/bin/codex")
+	check("codex-beta", "-codex-bin", "codex-beta")
+	if _, err := flags(t, "-codex-bin", "").Resolve(); err == nil {
+		t.Fatal("empty codex-bin accepted")
+	}
+}
+
 func TestEmptyExclude(t *testing.T) {
 	cleanEnv(t)
 	for _, tc := range []struct {
@@ -111,6 +131,7 @@ func TestMalformedConfig(t *testing.T) {
 		"AMESH_CLAUDE_CONFIG_DIRS": "~/one::~/two",
 		"AMESH_EXCLUDE":            "/a::/b",
 		"AMESH_CODEX_HOMES":        "/valid:relative",
+		"AMESH_CODEX_BIN":          "bin/codex",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

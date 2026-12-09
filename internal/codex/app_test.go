@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/coder/websocket"
@@ -145,8 +146,8 @@ echo '{"id":2,"result":{}}'
 	if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin)
-	queued, err := New(threadHome).Deliver(t.Context(), "thread", "id", "hello", func() bool { return true })
+	t.Setenv("PATH", "")
+	queued, err := New(threadHome, filepath.Join(bin, "codex")).Deliver(t.Context(), "thread", "id", "hello", func() bool { return true })
 	if err != nil || !queued {
 		t.Fatal(queued, err)
 	}
@@ -162,5 +163,17 @@ echo '{"id":2,"result":{}}'
 	}
 	if err = json.Unmarshal(raw, &req); err != nil || req.Method != "thread/queue/add" || req.Params.ThreadID != "thread" {
 		t.Fatal(req, err)
+	}
+}
+
+func TestQueueFallbackReportsStderr(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho 'not logged in' >&2\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", "")
+	_, err := New(t.TempDir(), bin).Deliver(t.Context(), "thread", "id", "hello", func() bool { return true })
+	if err == nil || !strings.Contains(err.Error(), "codex stderr: not logged in") {
+		t.Fatal(err)
 	}
 }
