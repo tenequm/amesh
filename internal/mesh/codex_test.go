@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tenequm/amesh/internal/config"
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/hub"
 	"github.com/tenequm/amesh/internal/hub/hubtest"
@@ -270,5 +272,21 @@ func TestCodexMemberSurvivesMissedScanWhilePipeOpen(t *testing.T) {
 	}
 	if _, ok := b.member(key); !ok {
 		t.Fatal("thread is not a member after it reappeared")
+	}
+}
+
+func TestWarnMissingCodexTools(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "lsof"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	cfg := config.Config{CodexHomes: []string{filepath.Join(t.TempDir(), "absent")}, CodexBin: "codex"}
+	if missing := warnMissingCodexTools(cfg); missing != nil {
+		t.Fatalf("checked without a Codex home: %v", missing)
+	}
+	cfg.CodexHomes = append(cfg.CodexHomes, t.TempDir())
+	if missing := warnMissingCodexTools(cfg); !slices.Equal(missing, []string{"sqlite3", "codex"}) {
+		t.Fatal(missing)
 	}
 }

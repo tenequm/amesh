@@ -59,7 +59,7 @@ var _ mcpserver.MeshBackend = (*Backend)(nil)
 func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, client *hub.Client) *Backend {
 	apps := make(map[string]threadDelivery, len(cfg.CodexHomes))
 	for _, home := range cfg.CodexHomes {
-		apps[home] = codex.New(home)
+		apps[home] = codex.New(home, cfg.CodexBin)
 	}
 	b := &Backend{threads: apps, links: map[string]replyLink{}, endpoints: make(map[string]endpoint), ack: client.Ack, cfg: cfg, sessions: sessions, relays: relays, client: client, members: make(map[string]member), localHops: make(map[[2]string]int64), wake: make(chan struct{}, 1)}
 	if sessions != nil {

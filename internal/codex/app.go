@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -36,20 +37,56 @@ type rpcError struct {
 func (e *rpcError) Error() string { return fmt.Sprintf("app-server request failed (%d)", e.Code) }
 
 type App struct {
-	home, socket string
-	mu           sync.RWMutex
-	status       map[string]string
+	home, socket, bin string
+	mu                sync.RWMutex
+	status            map[string]string
 }
 
-func New(home string) *App {
-	return &App{home: home, socket: filepath.Join(home, "app-server-control", "app-server-control.sock"), status: map[string]string{}}
+func New(home, bin string) *App {
+	return &App{home: home, bin: bin, socket: filepath.Join(home, "app-server-control", "app-server-control.sock"), status: map[string]string{}}
 }
 
 type rpc struct {
-	send  func(context.Context, any) error
-	read  func(context.Context, *packet) error
-	close func()
-	id    int
+	send   func(context.Context, any) error
+	read   func(context.Context, *packet) error
+	close  func()
+	stderr func() string
+	id     int
+}
+
+// withStderr stops a spawned app-server and adds the end of its stderr, since its stdout alone only shows EOF.
+func (r *rpc) withStderr(err error) error {
+	if r.stderr == nil {
+		return err
+	}
+	r.close()
+	if tail := r.stderr(); tail != "" {
+		return fmt.Errorf("%w (codex stderr: %s)", err, tail)
+	}
+	return err
+}
+
+const stderrTail = 1 << 10
+
+type tailBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > stderrTail {
+		t.b = t.b[len(t.b)-stderrTail:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.b))
 }
 
 type packet struct {
@@ -104,9 +141,11 @@ func (a *App) dial(ctx context.Context) (*rpc, error) {
 	}, nil
 }
 
-func stdio(ctx context.Context, home string) (*rpc, error) {
-	cmd := exec.CommandContext(ctx, "codex", "app-server", "--listen", "stdio://")
+func stdio(ctx context.Context, home, bin string) (*rpc, error) {
+	cmd := exec.CommandContext(ctx, bin, "app-server", "--listen", "stdio://")
 	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
+	stderr := new(tailBuffer)
+	cmd.Stderr = stderr
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err
@@ -125,11 +164,12 @@ func stdio(ctx context.Context, home string) (*rpc, error) {
 	return &rpc{
 		send: func(_ context.Context, v any) error { return enc.Encode(v) },
 		read: func(_ context.Context, p *packet) error { return dec.Decode(p) },
-		close: func() {
+		close: sync.OnceFunc(func() {
 			_ = in.Close()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-		},
+		}),
+		stderr: stderr.String,
 	}, nil
 }
 
@@ -170,14 +210,14 @@ func (a *App) Deliver(ctx context.Context, thread, id, content string, live func
 		if _, statErr := os.Stat(a.socket); !errors.Is(statErr, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
 			return false, err
 		}
-		r, err = stdio(ctx, a.home)
+		r, err = stdio(ctx, a.home, a.bin)
 		if err != nil {
 			return false, err
 		}
 	}
 	defer r.close()
 	if err = r.init(ctx); err != nil {
-		return false, err
+		return false, r.withStderr(err)
 	}
 	hosted := false
 	if daemon {
@@ -200,6 +240,7 @@ func (a *App) Deliver(ctx context.Context, thread, id, content string, live func
 		if _, rejected := errors.AsType[*rpcError](err); !rejected {
 			err = errors.Join(ErrUnconfirmed, err)
 		}
+		err = r.withStderr(err)
 	}
 	// Only a hosting app-server starts or steers the turn now; the durable queue waits for the next idle turn.
 	return !hosted, err

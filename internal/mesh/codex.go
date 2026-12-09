@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"os"
+	"os/exec"
+	"slices"
 	"time"
 
 	"github.com/tenequm/amesh/internal/codex"
+	"github.com/tenequm/amesh/internal/config"
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/envelope"
 	"github.com/tenequm/amesh/internal/mcpserver"
@@ -111,6 +115,18 @@ func (b *Backend) flushThreadReplies(ctx context.Context) {
 }
 
 func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
+	queued, err := b.deliverThread(ctx, s, d)
+	switch {
+	case err == nil || ctx.Err() != nil:
+	case errors.Is(err, codex.ErrUnconfirmed):
+		slog.Warn("codex delivery unconfirmed", "session", s.MeshKey(), "id", d.ID, "error", err)
+	default:
+		slog.Warn("codex delivery failed", "session", s.MeshKey(), "id", d.ID, "error", err)
+	}
+	return queued, err
+}
+
+func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
 	content, err := d.ThreadText()
 	if err != nil {
 		return false, err
@@ -182,4 +198,26 @@ func (b *Backend) nativeThreadAddress(s registry.Session) (string, error) {
 	from := envelope.Address(path)
 	b.endpoints[key] = endpoint{ref: contract.EndpointRef{ID: key}, from: from, listener: listener}
 	return from, nil
+}
+
+// A service manager's PATH is often minimal, and a missing tool otherwise surfaces only when a Codex peer is used.
+func warnMissingCodexTools(cfg config.Config) []string {
+	if !slices.ContainsFunc(cfg.CodexHomes, func(home string) bool {
+		_, err := os.Stat(home)
+		return err == nil
+	}) {
+		return nil
+	}
+	var missing []string
+	for _, tool := range append(slices.Clone(registry.CodexTools), cfg.CodexBin) {
+		if _, err := exec.LookPath(tool); err != nil {
+			hint := "extend the daemon's PATH"
+			if tool == cfg.CodexBin {
+				hint += " or set -codex-bin"
+			}
+			slog.Warn("codex peer tool not found", "tool", tool, "error", err, "hint", hint)
+			missing = append(missing, tool)
+		}
+	}
+	return missing
 }

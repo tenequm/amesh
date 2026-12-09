@@ -22,9 +22,14 @@ import (
 	"github.com/tenequm/amesh/internal/codex"
 )
 
+// CodexTools are the external commands the registry runs to identify Codex threads.
+var CodexTools = []string{lsofCommand, sqliteCommand}
+
 const (
-	writerLocks = "thread-writer-locks"
-	stateDB     = "state_5.sqlite"
+	lsofCommand   = "lsof"
+	sqliteCommand = "sqlite3"
+	writerLocks   = "thread-writer-locks"
+	stateDB       = "state_5.sqlite"
 	// The presence loop scans every second, and lsof plus sqlite3 cost tens of milliseconds, so scans reuse a check this recent.
 	codexRecheck = 10 * time.Second
 	probeTimeout = 2 * time.Second
@@ -112,7 +117,7 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 	files := openFiles{locks: make(threadLocks)}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, "lsof", "-nP", "-a", "-p", strconv.Itoa(pid), "-F0fn").Output() // #nosec G204 -- pid comes from kernel peer credentials.
+	raw, err := exec.CommandContext(ctx, lsofCommand, "-nP", "-a", "-p", strconv.Itoa(pid), "-F0fn").Output() // #nosec G204 -- pid comes from kernel peer credentials.
 	if err != nil {
 		return files, err
 	}
@@ -315,7 +320,7 @@ func queryThread(ctx context.Context, home, thread string) (*threadRow, error) {
 	defer cancel()
 	query := "select name,title,cwd,rollout_path,created_at,thread_source from threads where id='" + thread + "'"
 	// #nosec G204 -- thread is a canonical UUID from a held writer lock.
-	raw, err := exec.CommandContext(ctx, "sqlite3", "-readonly", "-json", filepath.Join(home, stateDB), query).Output()
+	raw, err := exec.CommandContext(ctx, sqliteCommand, "-readonly", "-json", filepath.Join(home, stateDB), query).Output()
 	if err != nil {
 		return nil, err
 	}

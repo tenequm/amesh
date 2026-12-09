@@ -30,6 +30,7 @@ func (b *Backend) Start(parent context.Context, store *state.Store, socketDir st
 	if err := envelope.SelfCheck(); err != nil {
 		return nil, errors.Join(fmt.Errorf("native envelope startup check: %w", err), store.Close())
 	}
+	warnMissingCodexTools(b.cfg)
 	if err := os.Mkdir(socketDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) { // #nosec G703 -- socketDir comes from daemon startup configuration.
 		return nil, errors.Join(err, store.Close())
 	}
