@@ -504,7 +504,7 @@ paths:
         - `UserPromptSubmit` (async hook): a prompt starting with any `NotHumanPromptPrefixes`
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
-          on that prompt's row, or no origin at all when the session's entrypoint is `t3-code`,
+          on that prompt's row, or no `origin.kind` at all when the session's entrypoint is `t3-code`,
           which writes its user's prompts without one; no row by the session's end means no
           report) before it posts
           `POST /peer/sessions/{key}/human`.
@@ -992,7 +992,7 @@ components:
         nameSource: {type: string, description: 'user or derived (open set).'}
         project: {type: string, description: 'The project name (contract.md section 7).'}
         status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "The registry's status at registration; waiting and others map to busy. Later changes travel in the heartbeat (A2)."}
-        entrypoint: {type: string, description: 'cli, sdk-cli or codex (open set).'}
+        entrypoint: {type: string, description: 'cli, sdk-cli, t3-code or codex (open set).'}
         claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex thread."}
         startedAt: {$ref: '#/components/schemas/Ms'}
     SessionInfo:
