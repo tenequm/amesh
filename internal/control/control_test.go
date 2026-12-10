@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -224,6 +225,50 @@ func TestPipeReportsT3Thread(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("", false)
+}
+
+func TestPipeT3ThreadFallsBackForOlderDaemon(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")
+	queries := make(chan url.Values, 3)
+	server := http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		if r.URL.Query().Has("t3Thread") {
+			reject(w, 400, contract.LocalErrorErrorBadRequest, `unknown parameter "t3Thread"`)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\n")
+		_ = rw.Flush()
+	})}
+	ln, err := listen(t.Context(), "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped })
+	dial := func() {
+		t.Helper()
+		c, e := dialPipe(t.Context(), "test.sock", nil, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_ = c.Close()
+	}
+	dial()
+	if first, second := <-queries, <-queries; !first.Has("t3Thread") || second.Has("t3Thread") {
+		t.Fatal("no fallback without the thread id", first, second)
+	}
+	t.Setenv("T3CODE_THREAD_ID", "-flag")
+	dial()
+	if q := <-queries; q.Has("t3Thread") || len(queries) != 0 {
+		t.Fatal("an invalid thread id was offered", q)
+	}
 }
 
 func TestUnregisteredPipeRefusedAfterBound(t *testing.T) {
