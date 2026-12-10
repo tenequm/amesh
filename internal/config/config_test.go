@@ -62,6 +62,7 @@ func TestEnvironmentAndFlagPrecedence(t *testing.T) {
 }
 
 func TestT3Bin(t *testing.T) {
+	cleanEnv(t)
 	t.Setenv("HOME", "/home/test")
 	t.Setenv("AMESH_T3_BIN", "~/bin/t3")
 	c, err := flags(t).Resolve()

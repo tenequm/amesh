@@ -13,8 +13,6 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/tenequm/amesh/internal/registry"
 )
 
 func TestLockSurvivesRestart(t *testing.T) {
@@ -263,10 +261,9 @@ func TestT3SnapshotDowngrade(t *testing.T) {
 	store := New(dir)
 	check(store.Lock())
 	defer store.Close()
-	thread := registry.Session{PID: 9, ProcStart: "start", T3ThreadID: "test-thread"}
 	idle := Member{
-		Key: thread.MeshKey(), PID: thread.PID, ProcStart: thread.ProcStart,
-		T3: T3Member{ID: thread.T3ThreadID, CWD: "/work/project", IdleSince: time.Now().UTC()},
+		Key: "4294967296-00000001", PID: 9, ProcStart: "start",
+		T3: T3Member{ID: "test-thread", CWD: "/work/project", IdleSince: time.Now().UTC()},
 	}
 	check(store.PutMember(idle))
 	claimed, err := store.BeginWrite("log", "delivery", idle.Key, time.Now().Add(time.Hour), ThreadMessage)
