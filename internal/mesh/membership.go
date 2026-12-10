@@ -20,17 +20,17 @@ import (
 const t3IdleTTL = 24 * time.Hour
 
 type member struct {
-	idleSince     time.Time
-	humanTurn     string
-	session       registry.Session
-	address       string
-	pipes         int
-	hosted, dirty bool
-	last          state.Registration
+	idleSince                    time.Time
+	humanTurn                    string
+	session                      registry.Session
+	address                      string
+	pipes                        int
+	hosted, dirty, statusChanged bool
+	last                         state.Registration
 }
 
 func (b *Backend) eligible(s registry.Session) bool {
-	return !s.MeshExcluded(b.cfg.ExcludeRoots)
+	return !s.MeshExcluded(b.cfg.ExcludeRoots) && (s.T3ThreadID == "" || slices.Contains(b.cfg.ClaudeConfigDirs, s.ConfigDir))
 }
 
 func (b *Backend) member(key string) (member, bool) {
@@ -63,13 +63,19 @@ func (m member) bindProcess(s registry.Session) registry.Session {
 }
 
 func (b *Backend) boundSession(s registry.Session) registry.Session {
-	if s.Entrypoint == "t3-code" && s.T3ThreadID == "" {
-		b.mu.RLock()
-		defer b.mu.RUnlock()
-		for _, m := range b.members {
-			if bound := m.bindProcess(s); bound.T3ThreadID != "" {
-				return bound
-			}
+	if s.Entrypoint != "t3-code" {
+		return s
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.boundProcess(s)
+}
+
+// The caller holds b.mu.
+func (b *Backend) boundProcess(s registry.Session) registry.Session {
+	for _, m := range b.members {
+		if m.session.Key == s.Key && m.session.T3ThreadID != "" {
+			return m.bindProcess(s)
 		}
 	}
 	return s
@@ -169,22 +175,16 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	if !b.eligible(s) || b.store == nil {
 		return nil, errors.New("mesh unavailable for session")
 	}
-	if s.Entrypoint == "t3-code" {
-		b.presence.Lock()
-		defer b.presence.Unlock()
-		raw := s
-		raw.T3ThreadID = ""
-		bound := b.boundSession(raw)
-		if bound.T3ThreadID != "" && s.T3ThreadID != "" && bound.T3ThreadID != s.T3ThreadID {
-			return nil, errors.New("conflicting T3 thread id for process")
-		}
-		if s.T3ThreadID == "" {
-			s.T3ThreadID = bound.T3ThreadID
-		}
-	}
-	key := s.MeshKey()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if s.Entrypoint == "t3-code" {
+		bound := b.boundProcess(s)
+		if s.T3ThreadID != "" && bound.T3ThreadID != s.T3ThreadID {
+			return nil, errors.New("conflicting T3 thread id for process")
+		}
+		s = bound
+	}
+	key := s.MeshKey()
 	m := b.members[key]
 	if (m.session.Codex && (!s.Codex || m.session.SessionID != s.SessionID)) || (m.session.PID != 0 && m.session.T3ThreadID != s.T3ThreadID) {
 		return nil, errors.New("thread key collision")
@@ -193,7 +193,7 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 		m.pipes = 0
 	}
 	if s.T3ThreadID != "" && status(m.session) != status(s) {
-		b.heartbeatDue = true
+		m.statusChanged = true
 	}
 	m.session = s
 	if _, err := b.client.Connection(); errors.Is(err, hub.ErrNoHub) && m.address == "" {
@@ -305,6 +305,9 @@ func (b *Backend) end(ctx context.Context, key string, reason contract.SessionEn
 	if err != nil || n > 0 {
 		return err
 	}
+	if _, hosted := b.member(key); hosted {
+		return nil
+	}
 	_, err = b.client.End(ctx, key, contract.SessionEndRequest{Reason: reason})
 	if err != nil {
 		return err
@@ -313,6 +316,13 @@ func (b *Backend) end(ctx context.Context, key string, reason contract.SessionEn
 	defer b.mu.Unlock()
 	m := b.members[key]
 	if m.hosted {
+		// A T3 pipe may have reattached while the hub was ending its expired registration.
+		if m.session.T3ThreadID != "" {
+			m.last = state.Registration{}
+			b.members[key] = m
+			b.changed()
+			return b.persist(key, m)
+		}
 		return nil
 	}
 	// A Codex thread can drop out of one scan while its pipe stays open (a newer sibling, a failed probe).
@@ -451,10 +461,11 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	s, found := byKey[m.session.Key]
 	s = m.bindProcess(s)
 	found = found && s.MeshKey() == key
-	if !found && live.Unavailable(m.session) {
+	if !found && live.Unavailable(m.session) && (m.idleSince.IsZero() || time.Since(m.idleSince) < t3IdleTTL) {
 		return nil, nil
 	}
 	prior := m
+	m.statusChanged = false
 	switch {
 	case found:
 		m.hosted = b.eligible(s)
@@ -483,7 +494,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 		}
 		b.members[key] = m
 	}
-	return &observation{m, found, status(prior.session) != status(m.session)}, nil
+	return &observation{m, found, prior.statusChanged || status(prior.session) != status(m.session)}, nil
 }
 
 func (b *Backend) runPresence(ctx context.Context) {

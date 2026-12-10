@@ -3,13 +3,22 @@ package mesh
 import (
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/tenequm/amesh/internal/config"
 	"github.com/tenequm/amesh/internal/contract"
+	"github.com/tenequm/amesh/internal/hub"
+	"github.com/tenequm/amesh/internal/hub/hubtest"
+	"github.com/tenequm/amesh/internal/mcpserver"
 	"github.com/tenequm/amesh/internal/registry"
+	"github.com/tenequm/amesh/internal/relay/relaytest"
 )
 
 func t3Session() registry.Session {
@@ -18,6 +27,7 @@ func t3Session() registry.Session {
 	s.T3ThreadID = "thread-one"
 	s.SocketPath = "/tmp/amesh-example.sock"
 	s.Status = "busy"
+	s.ConfigDir = "/example/claude"
 	return s
 }
 
@@ -59,6 +69,7 @@ func TestT3Membership(t *testing.T) {
 			t.Fatalf("heartbeat %v, want %q", sessions, want)
 		}
 	}
+	b.cfg.ClaudeConfigDirs = []string{s.ConfigDir}
 	b.synchronized = true
 	raw := s
 	raw.T3ThreadID = ""
@@ -114,5 +125,190 @@ func TestT3KeyNamespace(t *testing.T) {
 	other.T3ThreadID += "-other"
 	if slices.Contains([]string{process.MeshKey(), codex.MeshKey(), other.MeshKey()}, s.MeshKey()) {
 		t.Fatal("thread identity aliases another member")
+	}
+}
+
+func fakeT3(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("T3_RECORD", dir)
+	t.Setenv("T3_TEST_EXIT", "0")
+	cmd := filepath.Join(dir, "t3")
+	if err := os.WriteFile(cmd, []byte(`#!/bin/sh
+printf '%s\n' "$@" >> "$T3_RECORD/argv"
+cat > "$T3_RECORD/stdin"
+exit "${T3_TEST_EXIT:-0}"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return cmd
+}
+
+func TestT3LocalWake(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	b.client = hub.New(config.Config{})
+	bin := fakeT3(t)
+	b.cfg.T3Bin = bin
+	s := t3Session()
+	b.cfg.ClaudeConfigDirs = []string{s.ConfigDir}
+	inbox, lines, err := relaytest.Inbox(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SocketPath = inbox
+	raw := s
+	raw.T3ThreadID = ""
+	sender := testSession()
+	sender.PID++
+	sender.Name = "sender"
+	sender.SocketPath = "/tmp/sender.sock"
+	*r = testRegistry{raw, sender}
+	p, err := b.Connect(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := b.Connect(t.Context(), sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	to := b.members[s.MeshKey()].address
+	send := func() mcpserver.SendResult {
+		t.Helper()
+		res, e := b.SendMessage(t.Context(), sender, mcpserver.SendArgs{To: to, Message: "example\nsecond line"})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return res
+	}
+	if got := send(); !got.Accepted {
+		t.Fatal(got)
+	}
+	var frame contract.NativeUserFrame
+	if err = json.Unmarshal(<-lines, &frame); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(filepath.Join(filepath.Dir(bin), "argv")); !os.IsNotExist(err) {
+		t.Fatal("live send invoked T3")
+	}
+	_ = p.Close()
+	*r = testRegistry{sender}
+	if err = b.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := send(); !got.Accepted || !strings.Contains(value(got.Note), "Queued") {
+		t.Fatalf("idle send: %v", value(got.Reason))
+	}
+	argv, err := os.ReadFile(filepath.Join(filepath.Dir(bin), "argv"))
+	if err != nil || string(argv) != "thread\nsend\nthread-one\n-\n" {
+		t.Fatalf("argv %q: %v", argv, err)
+	}
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(bin), "stdin"))
+	if err != nil || string(content) != frame.Message.Content {
+		t.Fatal("queued and native envelopes differ", err)
+	}
+	t.Setenv("T3_TEST_EXIT", "3")
+	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "exit status 3") {
+		t.Fatalf("failed send: %v", value(got.Reason))
+	}
+	if err = os.Remove(bin); err != nil {
+		t.Fatal(err)
+	}
+	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "AMESH_T3_BIN") {
+		t.Fatalf("missing CLI: %v", value(got.Reason))
+	}
+	pair := [2]string{s.MeshKey(), sender.MeshKey()}
+	slices.Sort(pair[:])
+	if b.localHops[pair] != 2 {
+		t.Fatal("failed sends charged hops", b.localHops)
+	}
+}
+
+func TestUnreportedT3ProcessEnds(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	b.client = hub.New(config.Config{})
+	s := t3Session()
+	s.T3ThreadID = ""
+	*r = testRegistry{s}
+	p, err := b.Connect(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := b.member(s.Key.MeshKey()); !ok {
+		t.Fatal("unreported thread lost its process identity")
+	}
+	_ = p.Close()
+	*r = nil
+	if err = b.reconcile(t.Context()); err != nil || len(b.members) != 0 {
+		t.Fatalf("unreported T3 process retained after exit: %v", err)
+	}
+}
+
+func TestT3HubWakeAndReplay(t *testing.T) {
+	reports := make(chan contract.StateReport, 3)
+	var attempts atomic.Int32
+	b, _ := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/reports": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.ReportsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var report contract.StateReport
+			_ = json.Unmarshal(req.Reports[0], &report)
+			reports <- report
+			if attempts.Add(1) == 1 {
+				_, _ = w.Write([]byte("{}"))
+				return
+			}
+			current := contract.DeliveryState(report.State)
+			_ = json.NewEncoder(w).Encode(contract.ReportsResponse{Results: []contract.ReportsResponseResultsItem{{ID: report.ID, Applied: true, State: &current}}})
+		},
+	})
+	b.cfg.T3Bin = fakeT3(t)
+	s := t3Session()
+	b.cfg.ClaudeConfigDirs = []string{s.ConfigDir}
+	p, err := b.Connect(t.Context(), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p.Close()
+	conn, _ := b.client.Connection()
+	if err = b.prepareLog(t.Context(), conn); err != nil {
+		t.Fatal(err)
+	}
+	var msg contract.MessageEvent
+	_ = json.Unmarshal(hubtest.Example(t, "eventMessage"), &msg)
+	msg.Session = s.MeshKey()
+	msg.ExpiresAt = time.Now().Add(time.Hour).UnixMilli()
+	if _, err = b.bind(conn, msg.Endpoint, []string{msg.Session}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.receive(t.Context(), conn, msg); err == nil {
+		t.Fatal("missing report acknowledgement ignored")
+	}
+	if err = b.receive(t.Context(), conn, msg); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.receive(t.Context(), conn, msg); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := <-reports; got.ID != msg.ID || got.State != "accepted" || got.Session != msg.Session {
+			t.Fatal("unexpected queued delivery report", got)
+		}
+	}
+	argv, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
+	if err != nil || string(argv) != "thread\nsend\nthread-one\n-\n" {
+		t.Fatal("replay queued another turn", err)
+	}
+	content, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "stdin"))
+	if err != nil || !strings.Contains(string(content), `reply_to="`+msg.Endpoint.ID+`"`) {
+		t.Fatal("missing conversation endpoint", err)
+	}
+	msg.ID = uuid.NewString()
+	t.Setenv("T3_TEST_EXIT", "1")
+	if err = b.receive(t.Context(), conn, msg); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-reports; got.State != "dropped" || value(got.Reason) != contract.DropReasonRouteFailed {
+		t.Fatal(got)
 	}
 }

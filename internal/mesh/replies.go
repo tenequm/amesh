@@ -159,7 +159,7 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		msg.FromName = ep.ref.Name
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, Session: n.session, Log: conn.Log, Message: msg, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond}
-	if s.Codex {
+	if s.Codex || idleT3(s) {
 		return b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, err := b.writeThread(ctx, s, d); return err })
 	}
 	return b.relays.WriteNotice(ctx, d, source, n.cause, n.peer, n.detail)

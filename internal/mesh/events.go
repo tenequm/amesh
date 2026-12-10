@@ -150,7 +150,7 @@ func (b *Backend) prepareLog(ctx context.Context, conn contract.HelloResponse) e
 	for id, e := range entries {
 		status, reason := contract.DeliveryStateUnknown, contract.DropReason("")
 		b.mu.RLock()
-		thread := b.members[e.Session].session.Codex
+		thread := e.Kind == state.ThreadMessage || b.members[e.Session].session.Codex
 		b.mu.RUnlock()
 		if thread && e.Phase == state.Written {
 			status = contract.DeliveryStateAccepted
@@ -183,12 +183,12 @@ func (b *Backend) deliverySession(ctx context.Context, key string) (registry.Ses
 func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg contract.MessageEvent) error {
 	key := msg.Session
 	if known, err := b.store.Contains(conn.Log, msg.ID); known || err != nil {
-		if m, _ := b.member(key); err == nil && m.session.Codex {
+		if m, _ := b.member(key); err == nil {
 			entries, e := b.store.OpenEntries(conn.Log)
 			if e != nil {
 				return e
 			}
-			if open, ok := entries[msg.ID]; ok {
+			if open, ok := entries[msg.ID]; ok && (open.Kind == state.ThreadMessage || m.session.Codex) {
 				status := contract.DeliveryStateUnknown
 				if open.Phase == state.Written {
 					status = contract.DeliveryStateAccepted
@@ -225,8 +225,10 @@ func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg 
 		return errors.New("message endpoint has no bound relay")
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, ReplyAddress: msg.Endpoint.Peer, ReplyTo: msg.Endpoint.ID, ID: msg.ID, Session: key, Log: conn.Log, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond, Message: envelope.Message{From: ep.from, FromSession: msg.Endpoint.ID, FromName: msg.Endpoint.Name, FromMode: value(msg.FromMode), HopChain: msg.HopChain, Body: msg.Text}}
-	if s.Codex {
-		b.linkReply(d, key, "", true)
+	if s.Codex || idleT3(s) {
+		if s.Codex {
+			b.linkReply(d, key, "", true)
+		}
 		_, err = b.writeThread(ctx, s, d)
 		if ctx.Err() != nil {
 			return ctx.Err()

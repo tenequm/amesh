@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const ThreadMessage = "thread-message"
+
 const (
 	recordFile = "delivered.json"
 	maxClaims  = 32768
@@ -230,7 +232,7 @@ func (s *Store) BeginWrite(log, id, session string, expiresAt time.Time, kind st
 	}
 	prior, exists := s.data.IDs[id]
 	exists = exists && prior.Expires > now.UnixNano()
-	if kind != "message" && kind != "notice" {
+	if kind != "message" && kind != ThreadMessage && kind != "notice" {
 		return false, errors.New("invalid entry kind")
 	}
 	if exists {

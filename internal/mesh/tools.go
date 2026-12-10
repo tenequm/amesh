@@ -304,7 +304,7 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	switch {
 	case err != nil:
 		slog.Warn("message delivery failed", "to", target.address, "error", err)
-	case receiver.Codex:
+	case receiver.Codex || idleT3(receiver):
 		queued, err = b.writeThread(ctx, receiver, d)
 	default:
 		if err = b.relays.Write(ctx, d); err != nil {
@@ -314,7 +314,7 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	note := "Sent. A reply, if any, arrives later as a message from " + target.address + "."
 	switch {
 	case errors.Is(err, codex.ErrUnconfirmed):
-		// The request reached Codex, so the message may run; a resend would queue a second turn.
+		// A resend could queue a second turn after an unconfirmed submission.
 		note = "Delivery to " + target.address + " was not confirmed, but it may still arrive. Do not resend it."
 	case err != nil:
 		b.mu.Lock()
@@ -323,6 +323,9 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 			b.localHops[pair]--
 		}
 		b.mu.Unlock()
+		if idleT3(receiver) {
+			return refused("Could not queue a turn for "+target.address+": "+err.Error(), nil), nil
+		}
 		return refused("The message could not be written to "+target.address+".", nil), nil
 	case queued:
 		note = "Queued for the next idle turn of " + target.address + "."
