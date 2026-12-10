@@ -422,7 +422,9 @@ paths:
         arguments: none for the mesh mode, `--parent <id>` for the lane mode, both under the one
         name `amesh` (D33). The daemon identifies
         the session from the connection's kernel peer pid (contract.md section 16) at the
-        upgrade and again on every tool call.
+        upgrade and again on every tool call. An otherwise complete Claude Code registry entry
+        may omit `status`. The daemon uses `busy` until the registry supplies a status.
+        An explicit `status` must be a nonempty string.
       security: []
       parameters:
         - name: arg
@@ -476,8 +478,10 @@ paths:
         '403':
           description: |-
             The caller is not a Claude Code session, or it is a mesh pipe in an excluded
-            directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`. The pipe prints `message` to stderr and exits 1, so the session has no
-            amesh tools.
+            directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`.
+            On an initial `not_in_session` refusal, the pipe retries with the original arguments
+            for up to 10 seconds from the first dial. On exhaustion or an `excluded` refusal,
+            the pipe prints `message` to stderr and exits 1.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LocalError'}
@@ -989,7 +993,7 @@ components:
         name: {type: string, description: "The registry's name, before address normalisation."}
         nameSource: {type: string, description: 'user or derived (open set).'}
         project: {type: string, description: 'The project name (contract.md section 7).'}
-        status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "The registry's status at registration; waiting and others map to busy. Later changes travel in the heartbeat (A2)."}
+        status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "An omitted registry status defaults to busy. Of explicit statuses, idle maps to idle and other nonempty strings map to busy. Later changes travel in the heartbeat (A2)."}
         entrypoint: {type: string, description: 'cli, sdk-cli or codex (open set).'}
         claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex thread."}
         startedAt: {$ref: '#/components/schemas/Ms'}

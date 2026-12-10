@@ -45,7 +45,7 @@ func dialPipe(ctx context.Context, socket string, args []string, reconnect bool)
 			}
 			var refusal contract.LocalError
 			if e := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&refusal); e == nil && refusal.Message != "" {
-				err = localError(refusal.Message)
+				err = localError{refusal.Error, refusal.Message}
 			} else {
 				err = fmt.Errorf("daemon refused upgrade (%s)", resp.Status)
 			}
@@ -53,6 +53,28 @@ func dialPipe(ctx context.Context, socket string, args []string, reconnect bool)
 	}
 	_ = conn.Close()
 	return nil, err
+}
+
+func initialDial(ctx context.Context, dial func(context.Context) (*bufferedConn, error)) (*bufferedConn, error) {
+	retry, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := dial(ctx)
+	for err != nil {
+		refusal, ok := errors.AsType[localError](err)
+		if !ok || refusal.code != contract.LocalErrorErrorNotInSession {
+			return nil, err
+		}
+		select {
+		case <-retry.Done():
+			return nil, errors.Join(ctx.Err(), refusal)
+		case <-time.After(250 * time.Millisecond):
+		}
+		conn, err = dial(retry)
+		if err != nil && retry.Err() != nil {
+			return nil, errors.Join(ctx.Err(), refusal)
+		}
+	}
+	return conn, nil
 }
 
 func redial(ctx context.Context, dial func(context.Context) (*bufferedConn, error)) (*bufferedConn, error) {
@@ -105,7 +127,7 @@ func readInput(ctx context.Context, in io.Reader, requests <-chan struct{}, bloc
 }
 
 func Pipe(ctx context.Context, socket string, args []string, in io.Reader, out io.Writer) error {
-	conn, err := dialPipe(ctx, socket, args, false)
+	conn, err := initialDial(ctx, func(ctx context.Context) (*bufferedConn, error) { return dialPipe(ctx, socket, args, false) })
 	if err != nil {
 		return err
 	}
