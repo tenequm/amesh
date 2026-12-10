@@ -505,9 +505,10 @@ paths:
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
           on that prompt's row, or no `origin.kind` at all when the session's entrypoint is `t3-code`,
-          which writes its user's prompts without one, unless the prompt starts with T3 Code's
+          which writes its user's prompts without one, unless the prompt carries T3 Code's
           `[T3 Code: ` sender note for a prompt another thread, a scheduled task or its tools
-          sent; the entrypoint is asserted by the host; no row by the session's end means no
+          sent (at its start, after an `Ultrathink:` line, or after a context handoff's
+          `User message:` line); the entrypoint is asserted by the host; no row by the session's end means no
           report) before it posts
           `POST /peer/sessions/{key}/human`.
         - `PreToolUse` on `mcp__amesh__.*` (D33, D34): with `agent_id` (a
