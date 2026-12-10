@@ -137,6 +137,7 @@ func fakeT3(t *testing.T) string {
 	if err := os.WriteFile(cmd, []byte(`#!/bin/sh
 printf '%s\n' "$@" >> "$T3_RECORD/argv"
 cat > "$T3_RECORD/stdin"
+[ "$T3_TEST_EXIT" = 0 ] || echo "thread not found" >&2
 exit "${T3_TEST_EXIT:-0}"
 `), 0o700); err != nil {
 		t.Fatal(err)
@@ -208,7 +209,7 @@ func TestT3LocalWake(t *testing.T) {
 		t.Fatal("queued and native envelopes differ", err)
 	}
 	t.Setenv("T3_TEST_EXIT", "3")
-	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "exit status 3") {
+	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "exit status 3: thread not found") {
 		t.Fatalf("failed send: %v", value(got.Reason))
 	}
 	if err = os.Remove(bin); err != nil {

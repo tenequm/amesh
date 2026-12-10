@@ -17,6 +17,8 @@ func (b *Backend) queueT3(ctx context.Context, id, text string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, b.cfg.T3Bin, "thread", "send", id, "-") // #nosec G204 G702 -- the daemon selects the executable. The validated thread id is one argument and content stays on stdin.
 	cmd.Stdin = strings.NewReader(text)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	cmd.WaitDelay = time.Second
 	if err := cmd.Start(); err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, exec.ErrNotFound) {
@@ -27,6 +29,9 @@ func (b *Backend) queueT3(ctx context.Context, id, text string) error {
 	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
 			return errors.Join(codex.ErrUnconfirmed, ctx.Err())
+		}
+		if cause, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n"); cause != "" {
+			return fmt.Errorf("t3 thread send: %w: %s", err, cause)
 		}
 		return fmt.Errorf("t3 thread send: %w", err)
 	}
