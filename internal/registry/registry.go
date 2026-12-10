@@ -120,6 +120,19 @@ func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {
 	return Session{}, errNoSession
 }
 
+// Nested reports whether pid runs under another Claude Code session, whose environment it inherits.
+func (r *Registry) Nested(ctx context.Context, pid int) (bool, error) {
+	parent, _, err := r.lookup(pid)
+	if err != nil {
+		return false, err
+	}
+	_, err = r.Resolve(ctx, parent)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 var (
 	errNoSession        = fmt.Errorf("no live Claude session for caller: %w", os.ErrNotExist)
 	ErrEntryUnavailable = errors.New("session registry entry unavailable")

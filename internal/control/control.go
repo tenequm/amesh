@@ -269,8 +269,13 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if parent == "" && codex == nil && s.Entrypoint == "t3-code" {
-		s.T3ThreadID = r.URL.Query().Get("t3Thread")
+	if id := r.URL.Query().Get("t3Thread"); id != "" && parent == "" && codex == nil && s.Entrypoint == "t3-code" {
+		// A Claude session started inside a T3 thread inherits its entrypoint and thread id, so only a top-level process may claim the thread.
+		if nested, e := d.registry.Nested(r.Context(), s.PID); e == nil && !nested {
+			s.T3ThreadID = id
+		} else {
+			log.Info("T3 thread id ignored", "nested", nested, "error", e)
+		}
 	}
 	var handle io.Closer
 	if parent == "" && (codex == nil || s.Codex) {

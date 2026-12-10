@@ -57,7 +57,7 @@ The `PreToolUse` hook keeps the mesh tools away from subagents. The `UserPromptS
 
 ### T3 Code threads
 
-When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
+When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint and only when no other Claude session is an ancestor of the caller, because a Claude session started inside a T3 thread inherits the variable. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
 
 A running Claude process receives peer messages on its native socket. After the daemon observes its exit, the thread stays listed as `idle` for 24 hours, matching the hub queue lifetime. During this window, amesh passes the same peer envelope and reply instructions to `t3 thread send <threadId> -` on stdin. A successful send means T3 Code queued the turn. Reattaching the thread clears its idle deadline. Claude sessions without a reported thread ID follow the usual process lifetime.
 

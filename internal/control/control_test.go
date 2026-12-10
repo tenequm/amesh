@@ -209,11 +209,21 @@ func TestPipeReportsT3Thread(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry = bytes.Replace(entry, []byte("{"), []byte(`{"entrypoint":"t3-code",`), 1)
-	if err := os.WriteFile(path, entry, 0o600); err != nil {
+	if err = os.WriteFile(path, entry, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	check("thread-one", false)
 	check("thread-one", true)
+	ppid := os.Getppid()
+	start, err := registry.ProcessStart(ppid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, _ := json.Marshal(map[string]any{"pid": ppid, "procStart": start, "sessionId": "outer", "name": "outer", "cwd": dir, "messagingSocketPath": "/tmp/amesh-outer.sock", "peerProtocol": 1, "status": "idle", "entrypoint": "t3-code"})
+	if err = os.WriteFile(filepath.Join(dir, "sessions", strconv.Itoa(ppid)+".json"), outer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("", false)
 }
 
 func TestUnregisteredPipeRefusedAfterBound(t *testing.T) {
