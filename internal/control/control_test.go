@@ -717,20 +717,22 @@ func TestPipeReportsLostFinalInput(t *testing.T) {
 }
 
 func TestHumanOriginTrustsUnattributedT3CodePrompts(t *testing.T) {
+	agent := `[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]` + "\n\nhello"
 	for _, c := range []struct {
-		kind, entrypoint string
-		want             bool
+		kind, entrypoint, prompt string
+		want                     bool
 	}{
-		{"human", "cli", true},
-		{"human", "sdk-ts", true},
-		{"", "t3-code", true},
-		{"", "cli", false},
-		{"", "sdk-ts", false},
-		{"peer", "t3-code", false},
-		{"task-notification", "t3-code", false},
+		{"human", "cli", "hello", true},
+		{"human", "sdk-ts", "hello", true},
+		{"", "t3-code", "hello", true},
+		{"", "t3-code", agent, false},
+		{"", "cli", "hello", false},
+		{"", "sdk-ts", "hello", false},
+		{"peer", "t3-code", "hello", false},
+		{"task-notification", "t3-code", "hello", false},
 	} {
-		if got := humanOrigin(origin{Kind: c.kind}, registry.Session{Entrypoint: c.entrypoint}); got != c.want {
-			t.Errorf("humanOrigin(%q, %q) = %v, want %v", c.kind, c.entrypoint, got, c.want)
+		if got := humanOrigin(origin{Kind: c.kind}, registry.Session{Entrypoint: c.entrypoint}, c.prompt); got != c.want {
+			t.Errorf("humanOrigin(%q, %q, %q) = %v, want %v", c.kind, c.entrypoint, c.prompt, got, c.want)
 		}
 	}
 }

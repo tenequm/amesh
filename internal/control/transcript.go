@@ -100,7 +100,7 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 		}
 		offset = next
 		if matched != nil {
-			if humanOrigin(*matched, current) && ctx.Err() == nil {
+			if humanOrigin(*matched, current, *h.Prompt) && ctx.Err() == nil {
 				if err := d.mesh.HumanTurn(ctx, current); err != nil && d.ctx.Err() == nil {
 					slog.Warn("human turn report failed", "error", err)
 				}
@@ -116,10 +116,13 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 }
 
 // humanOrigin trusts an unattributed prompt only from T3 Code, which writes its user's prompts with no origin;
-// SDK lanes driven by other agents write the same, so they still need an explicit human origin.
-func humanOrigin(o origin, s registry.Session) bool {
-	return o.Kind == "human" || (o.Kind == "" && s.Entrypoint == "t3-code")
+// SDK lanes driven by other agents write the same, so they still need an explicit human origin. T3 Code
+// prefixes a prompt another thread, a scheduled task or its tools sent with a "[T3 Code: " sender note.
+func humanOrigin(o origin, s registry.Session, prompt string) bool {
+	return o.Kind == "human" || (o.Kind == "" && s.Entrypoint == "t3-code" && !strings.HasPrefix(prompt, t3SenderNote))
 }
+
+const t3SenderNote = "[T3 Code: "
 
 // Consume complete JSONL records only. Claude can append the rest of a row between polls.
 func scanTranscript(root *os.Root, rel string, offset int64, id string, h hookInput, after time.Time) (int64, *origin, error) {
