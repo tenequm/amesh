@@ -29,6 +29,7 @@ import (
 type meshService interface {
 	mcpserver.MeshBackend
 	Status(*contract.DaemonStatus) error
+	SessionKey(registry.Session) string
 }
 type laneService interface {
 	mcpserver.LaneBackend
@@ -50,9 +51,8 @@ type daemon struct {
 }
 
 type registration struct {
-	t3Thread string
-	key      registry.Key
-	parent   string
+	key    registry.Key
+	parent string
 }
 
 type peerPID struct{}
@@ -301,7 +301,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
 	defer stop()
-	reg := &registration{key: s.Key, parent: parent, t3Thread: s.T3ThreadID}
+	reg := &registration{s.Key, parent}
 	d.mu.Lock()
 	d.pipes[reg] = struct{}{}
 	d.mu.Unlock()

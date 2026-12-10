@@ -349,3 +349,40 @@ func TestQueueT3Outcomes(t *testing.T) {
 		t.Fatal("an invalid thread id reached the CLI")
 	}
 }
+
+func TestRunningT3HolderKeepsThread(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	b.client = hub.New(config.Config{})
+	s := t3Session()
+	b.cfg.ClaudeConfigDirs = []string{s.ConfigDir}
+	holder := s
+	holder.T3ThreadID = ""
+	reparented := holder
+	reparented.PID++
+	reparented.ProcStart = "reparented"
+	reparented.SocketPath = "/tmp/amesh-reparented.sock"
+	*r = testRegistry{holder, reparented}
+	connect := func(s registry.Session) {
+		t.Helper()
+		p, err := b.Connect(t.Context(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+	}
+	connect(s)
+	claim := reparented
+	claim.T3ThreadID = s.T3ThreadID
+	connect(claim)
+	if m, ok := b.member(s.MeshKey()); !ok || m.session.Key != holder.Key {
+		t.Fatal("a reparented session took over a running thread")
+	}
+	if _, ok := b.member(reparented.Key.MeshKey()); !ok {
+		t.Fatal("the reparented session lost its process identity")
+	}
+	*r = testRegistry{reparented}
+	connect(claim)
+	if m, ok := b.member(s.MeshKey()); !ok || m.session.Key != reparented.Key {
+		t.Fatal("the thread stayed with an exited process")
+	}
+}

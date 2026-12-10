@@ -71,6 +71,8 @@ func (b *Backend) boundSession(s registry.Session) registry.Session {
 	return b.boundSessionLocked(s)
 }
 
+func (b *Backend) SessionKey(s registry.Session) string { return b.boundSession(s).MeshKey() }
+
 func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
 	for _, m := range b.members {
 		if m.session.Key == s.Key && m.session.T3ThreadID != "" {
@@ -192,6 +194,14 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
+	if s.T3ThreadID != "" && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
+		// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
+		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
+			s.T3ThreadID = ""
+			key = s.MeshKey()
+			m = b.members[key]
+		}
+	}
 	if (m.session.Codex && (!s.Codex || m.session.SessionID != s.SessionID)) || (m.session.PID != 0 && m.session.T3ThreadID != s.T3ThreadID) {
 		return nil, errors.New("thread key collision")
 	}

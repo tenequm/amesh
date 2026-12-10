@@ -393,6 +393,8 @@ func (b humanBackend) Status(s *contract.DaemonStatus) error {
 
 func (b humanBackend) IsMember(key registry.Key) bool { return b.member == key }
 
+func (humanBackend) SessionKey(s registry.Session) string { return s.MeshKey() }
+
 func (humanBackend) OwnsRelay(addr string) bool { return addr == "uds:/tmp/amesh-identity-relay.sock" }
 
 func (b humanBackend) HumanTurn(_ context.Context, s registry.Session) error {
