@@ -167,14 +167,14 @@ func (b *Backend) prepareLog(ctx context.Context, conn contract.HelloResponse) e
 }
 
 func (b *Backend) deliverySession(ctx context.Context, key string) (registry.Session, bool, error) {
-	s, live, err := b.liveSession(ctx, key)
+	s, live, err := b.targetSession(ctx, key)
 	if !errors.Is(err, registry.ErrEntryUnavailable) || !registry.PendingEntry(err) {
 		return s, live, err
 	}
 	// Give a concurrent registry write one presence interval to finish.
 	select {
 	case <-time.After(time.Second):
-		return b.liveSession(ctx, key)
+		return b.targetSession(ctx, key)
 	case <-ctx.Done():
 		return registry.Session{}, false, ctx.Err()
 	}

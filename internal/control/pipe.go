@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 
 func dialPipe(ctx context.Context, socket string, args []string, reconnect bool) (*bufferedConn, error) {
 	q := url.Values{"arg": args}
+	if id := os.Getenv("T3CODE_THREAD_ID"); len(args) == 0 && id != "" {
+		q.Set("t3Thread", id)
+	}
 	if reconnect {
 		q.Set("reconnect", "1")
 	}

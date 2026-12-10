@@ -40,6 +40,7 @@ func (b *Backend) native(ctx context.Context, log, id string, e relay.Event) err
 	if err != nil {
 		return err
 	}
+	s = b.boundSession(s)
 	key := s.MeshKey()
 	ep, ok := b.endpoint(id)
 	if s.PID != e.Peer.PID || !b.IsMember(s.Key) || !b.eligible(s) || !ok || !slices.Contains(ep.parties, key) {

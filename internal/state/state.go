@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tenequm/amesh/internal/contract"
 	"golang.org/x/sys/unix"
 )
 
@@ -36,7 +37,15 @@ type Registration struct {
 	Project    string `json:"project,omitempty"`
 }
 
+type T3Member struct {
+	ID        string                          `json:"id"`
+	CWD       string                          `json:"cwd"`
+	IdleSince time.Time                       `json:"idleSince,omitzero"`
+	Session   contract.SessionRegisterRequest `json:"session"`
+}
+
 type Member struct {
+	T3           T3Member     `json:"t3,omitzero"`
 	ThreadID     string       `json:"threadId,omitempty"`
 	Registration Registration `json:"registration,omitzero"`
 	ConfigDir    string       `json:"configDir,omitempty"`

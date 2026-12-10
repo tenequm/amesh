@@ -75,6 +75,7 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 }
 
 func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
+	s = b.boundSession(s)
 	key := s.MeshKey()
 	if s.Codex && !b.newHumanTurn(key, s.HumanTurn) {
 		return nil

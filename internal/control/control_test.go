@@ -42,7 +42,7 @@ func request(t *testing.T, query string) *http.Request {
 }
 
 func TestUpgradeArgumentsAndRefusals(t *testing.T) {
-	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2"} {
+	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2", "t3Thread=-flag", "t3Thread=a&t3Thread=b", "arg=--parent&arg=x&t3Thread=a"} {
 		if _, _, err := mode(request(t, q)); err == nil {
 			t.Fatal(q)
 		}
@@ -165,6 +165,55 @@ func TestPipeWaitsForRegistryEntry(t *testing.T) {
 	if err := <-first; err != nil {
 		t.Fatalf("original pipe: %v", err)
 	}
+}
+
+type admissionMesh struct {
+	meshService
+	admitted chan registry.Session
+}
+
+func (m admissionMesh) Connect(_ context.Context, s registry.Session) (io.Closer, error) {
+	m.admitted <- s
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func TestPipeReportsT3Thread(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("T3CODE_THREAD_ID", "thread-one")
+	dir, key := liveEntry(t)
+	mesh := admissionMesh{admitted: make(chan registry.Session, 1)}
+	d := daemon{ctx: t.Context(), registry: registry.New([]string{dir}), mesh: mesh, pipes: make(map[*registration]struct{})}
+	server := http.Server{ConnContext: connContext, ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(d.upgrade)}
+	ln, err := listen(t.Context(), "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped; d.work.Wait() })
+	check := func(want string, reconnect bool) {
+		t.Helper()
+		c, e := dialPipe(t.Context(), "test.sock", nil, reconnect)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_ = c.Close()
+		if got := <-mesh.admitted; got.T3ThreadID != want || got.Key != key {
+			t.Fatalf("admission %v, want thread %q", got.Key, want)
+		}
+	}
+	check("", false)
+	path := filepath.Join(dir, "sessions", strconv.Itoa(key.PID)+".json")
+	entry, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry = bytes.Replace(entry, []byte("{"), []byte(`{"entrypoint":"t3-code",`), 1)
+	if err := os.WriteFile(path, entry, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("thread-one", false)
+	check("thread-one", true)
 }
 
 func TestUnregisteredPipeRefusedAfterBound(t *testing.T) {

@@ -126,7 +126,7 @@ func (b *Backend) reachablePeers(ctx context.Context, caller registry.Key, machi
 		if !m.hosted || m.address == "" || m.session.Key == caller {
 			continue
 		}
-		s, live, err := b.liveSession(ctx, key)
+		s, live, err := b.targetSession(ctx, key)
 		if err != nil || !live {
 			continue
 		}
@@ -167,6 +167,7 @@ func (b *Backend) machineName(conn contract.HelloResponse) string {
 }
 
 func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string) (mcpserver.Directory, error) {
+	s = b.boundSession(s)
 	conn, halt := b.client.Connection()
 	machine := b.machineName(conn)
 	m, _ := b.member(s.MeshKey())
@@ -216,7 +217,7 @@ func matches(input, full string) bool {
 func (b *Backend) reregister(ctx context.Context, key string) error {
 	b.presence.Lock()
 	defer b.presence.Unlock()
-	s, live, err := b.liveSession(ctx, key)
+	s, live, err := b.targetSession(ctx, key)
 	if err != nil {
 		return err
 	}
@@ -243,22 +244,34 @@ func (b *Backend) localTarget(to string) (member, bool) {
 }
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
+	s, available, err := b.targetSession(ctx, key)
+	return s, available && !idleT3(s), err
+}
+
+func idleT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
+
+func (b *Backend) targetSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	m, ok := b.member(key)
 	if !ok {
 		return registry.Session{}, false, nil
 	}
 	s, err := b.sessions.Resolve(ctx, m.session.PID)
-	if errors.Is(err, os.ErrNotExist) {
-		return registry.Session{}, false, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return registry.Session{}, false, err
 	}
-	return s, s.Key == m.session.Key && s.MeshKey() == key && b.eligible(s), nil
+	if err == nil && s.Key == m.session.Key {
+		s = m.bindProcess(s)
+		return s, s.MeshKey() == key && b.eligible(s), nil
+	}
+	if m.session.T3ThreadID != "" && b.eligible(m.session) && (m.idleSince.IsZero() || time.Since(m.idleSince) < t3IdleTTL) {
+		m.idleT3()
+		return m.session, true, nil
+	}
+	return registry.Session{}, false, nil
 }
 
 func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target member, senderAddress, message string, hopLimit int64) (mcpserver.SendResult, error) {
-	receiver, ok, err := b.liveSession(ctx, target.session.MeshKey())
+	receiver, ok, err := b.targetSession(ctx, target.session.MeshKey())
 	if err != nil {
 		return mcpserver.SendResult{}, err
 	}
@@ -318,6 +331,7 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 }
 
 func (b *Backend) SendMessage(ctx context.Context, s registry.Session, args mcpserver.SendArgs) (mcpserver.SendResult, error) {
+	s = b.boundSession(s)
 	conn, halt := b.client.Connection()
 	if halt != nil && !errors.Is(halt, hub.ErrNoHub) {
 		return refused(haltReason(halt), nil), nil

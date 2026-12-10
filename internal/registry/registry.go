@@ -25,8 +25,9 @@ type Key struct {
 }
 
 type Session struct {
-	Codex     bool
-	HumanTurn string
+	T3ThreadID string
+	Codex      bool
+	HumanTurn  string
 	Key
 	SessionID, Name, Project, CWD, ConfigDir, SocketPath, Status, FromMode, Version string
 	NameSource, Entrypoint                                                          string
@@ -34,12 +35,19 @@ type Session struct {
 }
 
 func (s Session) MeshKey() string {
-	// A Codex key derives from the thread so it survives a resume, and starts above the PID range so it never names a process.
+	if s.T3ThreadID != "" {
+		return threadKey("t3\x00" + s.T3ThreadID)
+	}
 	if s.Codex {
-		digest := sha256.Sum256([]byte(s.SessionID))
-		return fmt.Sprintf("%d-%x", 1<<32+uint64(binary.BigEndian.Uint32(digest[:4])), digest[4:8])
+		return threadKey(s.SessionID)
 	}
 	return s.Key.MeshKey()
+}
+
+func threadKey(id string) string {
+	// The decimal prefix sits above the PID range and fits the hub's ten-digit key grammar.
+	digest := sha256.Sum256([]byte(id))
+	return fmt.Sprintf("%d-%x", 1<<32+uint64(binary.BigEndian.Uint32(digest[:4])), digest[4:8])
 }
 
 func (k Key) MeshKey() string {
