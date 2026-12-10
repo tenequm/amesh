@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +24,13 @@ type Key struct {
 	PID       int
 	ProcStart string
 }
+
+const T3Entrypoint = "t3-code"
+
+// T3 Code ids are UUIDs, prefixed "mcp:" for threads its tools start.
+var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$`)
+
+func ValidT3ThreadID(id string) bool { return t3ThreadID.MatchString(id) }
 
 type Session struct {
 	T3ThreadID string

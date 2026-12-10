@@ -263,8 +263,8 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 		s = m.bindProcess(s)
 		return s, s.MeshKey() == key && b.eligible(s), nil
 	}
-	if m.session.T3ThreadID != "" && b.eligible(m.session) && (m.idleSince.IsZero() || time.Since(m.idleSince) < t3IdleTTL) {
-		m.idleT3()
+	if m.session.T3ThreadID != "" && b.eligible(m.session) && m.withinIdleTTL() {
+		m.markIdle()
 		return m.session, true, nil
 	}
 	return registry.Session{}, false, nil

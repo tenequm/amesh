@@ -56,23 +56,22 @@ func (b *Backend) IsMember(key registry.Key) bool {
 
 // Only the process admitted by the pipe can use its reported thread identity.
 func (m member) bindProcess(s registry.Session) registry.Session {
-	if m.session.T3ThreadID != "" && s.Key == m.session.Key && s.Entrypoint == "t3-code" && s.ConfigDir == m.session.ConfigDir {
+	if m.session.T3ThreadID != "" && s.Key == m.session.Key && s.Entrypoint == registry.T3Entrypoint && s.ConfigDir == m.session.ConfigDir {
 		s.T3ThreadID = m.session.T3ThreadID
 	}
 	return s
 }
 
 func (b *Backend) boundSession(s registry.Session) registry.Session {
-	if s.Entrypoint != "t3-code" {
+	if s.Entrypoint != registry.T3Entrypoint {
 		return s
 	}
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return b.boundProcess(s)
+	return b.boundSessionLocked(s)
 }
 
-// The caller holds b.mu.
-func (b *Backend) boundProcess(s registry.Session) registry.Session {
+func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
 	for _, m := range b.members {
 		if m.session.Key == s.Key && m.session.T3ThreadID != "" {
 			return m.bindProcess(s)
@@ -81,12 +80,16 @@ func (b *Backend) boundProcess(s registry.Session) registry.Session {
 	return s
 }
 
-func (m *member) idleT3() {
+func (m *member) markIdle() {
 	if m.idleSince.IsZero() {
 		m.idleSince = time.Now().UTC()
 	}
 	m.session.Status = string(contract.PeerStatusIdle)
 	m.session.SocketPath = ""
+}
+
+func (m member) withinIdleTTL() bool {
+	return m.idleSince.IsZero() || time.Since(m.idleSince) < t3IdleTTL
 }
 
 func (b *Backend) persist(key string, m member) error {
@@ -140,8 +143,8 @@ func (b *Backend) restore(ctx context.Context) error {
 				m.hosted = b.eligible(current)
 			} else {
 				m.idleSince = row.T3.IdleSince
-				m.idleT3()
-				m.hosted = time.Since(m.idleSince) < t3IdleTTL && b.eligible(m.session)
+				m.markIdle()
+				m.hosted = m.withinIdleTTL() && b.eligible(m.session)
 			}
 		}
 		if row.Key != m.session.MeshKey() {
@@ -177,8 +180,8 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if s.Entrypoint == "t3-code" {
-		bound := b.boundProcess(s)
+	if s.Entrypoint == registry.T3Entrypoint {
+		bound := b.boundSessionLocked(s)
 		if s.T3ThreadID != "" && bound.T3ThreadID != s.T3ThreadID {
 			return nil, errors.New("conflicting T3 thread id for process")
 		}
@@ -383,7 +386,7 @@ func (b *Backend) reconcile(ctx context.Context) error {
 			continue
 		}
 		m := obs.member
-		changed = changed || obs.statusChanged
+		changed = changed || obs.heartbeat
 		if local {
 			continue
 		}
@@ -449,11 +452,10 @@ func (b *Backend) reconcile(ctx context.Context) error {
 
 type observation struct {
 	member
-	found, statusChanged bool
+	found, heartbeat bool
 }
 
-// refreshMember compares a hosted identity with the registry snapshot. An unreadable entry
-// has unknown liveness and must not start an idle deadline or end a member.
+// An unreadable entry has unknown liveness, so it neither starts an idle deadline nor ends a member before its deadline.
 func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Session, live registry.Listing, local bool) (*observation, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -461,7 +463,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	s, found := byKey[m.session.Key]
 	s = m.bindProcess(s)
 	found = found && s.MeshKey() == key
-	if !found && live.Unavailable(m.session) && (m.idleSince.IsZero() || time.Since(m.idleSince) < t3IdleTTL) {
+	if !found && live.Unavailable(m.session) && m.withinIdleTTL() {
 		return nil, nil
 	}
 	prior := m
@@ -475,8 +477,8 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 		m.session = s
 		m.idleSince = time.Time{}
 	case m.session.T3ThreadID != "":
-		m.idleT3()
-		m.hosted = time.Since(m.idleSince) < t3IdleTTL && b.eligible(m.session)
+		m.markIdle()
+		m.hosted = m.withinIdleTTL() && b.eligible(m.session)
 	default:
 		m.hosted = m.pipes > 0 && !m.session.Codex
 	}
