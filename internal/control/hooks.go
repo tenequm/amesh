@@ -60,8 +60,12 @@ func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Se
 		if h.Agent == nil {
 			d.registry.RecordPermissionMode(s.Key, h.Mode)
 		}
-		if humanPrompt(*h.Prompt) && !d.meshExcluded(s) && d.mesh.IsMember(s.Key) {
-			d.scheduleTurn(s, h, received)
+		if !humanPrompt(*h.Prompt) || d.meshExcluded(s) {
+			break
+		}
+		member := d.mesh.IsMember(s.Key)
+		if member || s.Entrypoint == registry.T3Entrypoint {
+			d.scheduleTurn(s, h, received, !member)
 			w.WriteHeader(http.StatusAccepted)
 			return
 		}

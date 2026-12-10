@@ -33,7 +33,7 @@ import (
 	"github.com/tenequm/amesh/internal/state"
 )
 
-func processSession(t *testing.T, inbox, dir string) registry.Session {
+func processSession(t *testing.T, inbox, dir, entrypoint string) registry.Session {
 	t.Helper()
 	pid := os.Getpid()
 	var start string
@@ -60,7 +60,7 @@ func processSession(t *testing.T, inbox, dir string) registry.Session {
 	if err := os.Mkdir(entries, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(map[string]any{"pid": pid, "procStart": start, "sessionId": "amesh-mesh-test", "name": "review", "cwd": dir, "messagingSocketPath": path, "status": "idle", "version": "2.1.328", "peerProtocol": 1, "nameSource": "user", "entrypoint": "cli", "startedAt": time.Now().UnixMilli()})
+	raw, _ := json.Marshal(map[string]any{"pid": pid, "procStart": start, "sessionId": "amesh-mesh-test", "name": "review", "cwd": dir, "messagingSocketPath": path, "status": "idle", "version": "2.1.328", "peerProtocol": 1, "nameSource": "user", "entrypoint": entrypoint, "startedAt": time.Now().UnixMilli()})
 	if err := os.WriteFile(filepath.Join(entries, strconv.Itoa(pid)+".json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestPresenceWhileRegistryEntryIsBeingWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := meshDir(t)
-	healthy := processSession(t, inbox, dir)
+	healthy := processSession(t, inbox, dir, "cli")
 	pid := os.Getppid()
 	start, err := registry.ProcessStart(pid)
 	if err != nil {
@@ -178,7 +178,7 @@ func TestDeliveryRetriesAnIncompleteEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := meshDir(t)
-	s := processSession(t, inbox, dir)
+	s := processSession(t, inbox, dir, "cli")
 	path := filepath.Join(dir, "sessions", strconv.Itoa(s.PID)+".json")
 	complete, err := os.ReadFile(path)
 	if err != nil {
@@ -243,7 +243,7 @@ func TestCrashBeforeAcknowledgement(t *testing.T) {
 		t.Fatal(err)
 	}
 	seat := meshDir(t)
-	s := processSession(t, inbox, seat)
+	s := processSession(t, inbox, seat, "cli")
 	key := s.Key.MeshKey()
 	reports := make(chan contract.StateReport, 4)
 	var msg contract.MessageEvent

@@ -1,12 +1,16 @@
 package mesh
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +20,7 @@ import (
 	"github.com/tenequm/amesh/internal/codex"
 	"github.com/tenequm/amesh/internal/config"
 	"github.com/tenequm/amesh/internal/contract"
+	"github.com/tenequm/amesh/internal/control"
 	"github.com/tenequm/amesh/internal/hub"
 	"github.com/tenequm/amesh/internal/hub/hubtest"
 	"github.com/tenequm/amesh/internal/mcpserver"
@@ -124,6 +129,94 @@ func TestT3Membership(t *testing.T) {
 	probe("")
 	if ends.Load() != 1 || len(b.members) != 0 || len(b.localHops) != 0 {
 		t.Fatal("expired thread retained")
+	}
+}
+
+func TestT3PromptBeforePipe(t *testing.T) {
+	t.Run("thread", func(t *testing.T) { testT3PromptBeforePipe(t, false) })
+	t.Run("nested", func(t *testing.T) { testT3PromptBeforePipe(t, true) })
+}
+
+func testT3PromptBeforePipe(t *testing.T, nested bool) {
+	t.Helper()
+	const thread = "00000000-0000-4000-8000-000000000001"
+	t.Setenv("T3CODE_THREAD_ID", thread)
+	inbox, _, err := relaytest.Inbox(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := meshDir(t)
+	s := processSession(t, inbox, dir, registry.T3Entrypoint)
+	processPair := [2]string{"other", s.MeshKey()}
+	s.T3ThreadID = thread
+	threadPair := [2]string{"other", s.MeshKey()}
+	reports := make(chan string, 2)
+	b, _ := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/sessions/{key}/human": func(w http.ResponseWriter, r *http.Request) {
+			reports <- r.PathValue("key")
+			_, _ = io.WriteString(w, "{}")
+		},
+	})
+	b.localHops[processPair], b.localHops[threadPair] = 3, 3
+	b.cfg.ClaudeConfigDirs = []string{dir}
+	b.cfg.SocketPath = filepath.Join(dir, "control.sock")
+	sessions := registry.New(b.cfg.ClaudeConfigDirs)
+	b.sessions = sessions
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	stopped := make(chan error, 1)
+	go func() { stopped <- control.Serve(ctx, b.cfg, sessions, nil, b, nil) }()
+	defer func() {
+		cancel()
+		if e := <-stopped; e != nil {
+			t.Error(e)
+		}
+	}()
+	for control.Status(ctx, b.cfg.SocketPath, io.Discard) != nil {
+		if ctx.Err() != nil {
+			t.Fatal("control socket unavailable")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if nested {
+		pid := os.Getppid()
+		start, e := registry.ProcessStart(pid)
+		if e != nil {
+			t.Fatal(e)
+		}
+		entry, _ := json.Marshal(map[string]any{"pid": pid, "procStart": start, "sessionId": "outer", "name": "outer", "cwd": dir, "messagingSocketPath": inbox, "peerProtocol": 1, "status": "idle"})
+		if err = os.WriteFile(filepath.Join(dir, "sessions", strconv.Itoa(pid)+".json"), entry, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reset, keep := threadPair, processPair
+	if nested {
+		reset, keep = processPair, threadPair
+	}
+	transcript := filepath.Join(dir, "projects", "example", s.SessionID+".jsonl")
+	if err = os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	input := fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q,"prompt":"hello","prompt_id":"candidate","transcript_path":%q}`, s.SessionID, transcript)
+	control.Hook(ctx, b.cfg.SocketPath, strings.NewReader(input), io.Discard)
+	row := fmt.Sprintf(`{"type":"user","sessionId":%q,"promptId":"candidate","message":{"content":"hello"},"origin":{"kind":"human"}}`, s.SessionID)
+	if err = os.WriteFile(transcript, []byte(row+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = control.Pipe(ctx, b.cfg.SocketPath, nil, strings.NewReader(""), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case key := <-reports:
+		if key != reset[1] {
+			t.Fatalf("reported %s, want %s", key, reset[1])
+		}
+	case <-ctx.Done():
+		t.Fatal("no human turn after pipe admission")
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.localHops[reset] != 0 || b.localHops[keep] != 3 {
+		t.Fatal("human turn reset the wrong hop count", b.localHops)
 	}
 }
 

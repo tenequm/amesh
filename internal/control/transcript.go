@@ -40,7 +40,7 @@ type (
 
 type pendingTurn struct{ cancel context.CancelFunc }
 
-func (d *daemon) scheduleTurn(s registry.Session, h hookInput, received time.Time) {
+func (d *daemon) scheduleTurn(s registry.Session, h hookInput, received time.Time, awaitMember bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if old := d.turns[s.Key]; old != nil {
@@ -84,26 +84,38 @@ func (d *daemon) scheduleTurn(s registry.Session, h hookInput, received time.Tim
 				delete(d.turns, s.Key)
 			}
 		}()
-		d.confirmTurn(ctx, root, file, offset, s, h, received)
+		d.confirmTurn(ctx, root, file, offset, s, h, received, awaitMember)
 	})
 }
 
-func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, offset int64, s registry.Session, h hookInput, received time.Time) {
+func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, offset int64, s registry.Session, h hookInput, received time.Time, awaitMember bool) {
+	confirmed := false
 	for ctx.Err() == nil {
 		current, e := d.registry.Resolve(ctx, s.PID)
-		if e != nil || current.Key != s.Key || current.SessionID != s.SessionID || !d.mesh.IsMember(s.Key) || d.meshExcluded(current) {
+		if e != nil || current.Key != s.Key || current.SessionID != s.SessionID || d.meshExcluded(current) {
 			return
 		}
-		next, matched, err := scanTranscript(root, file, offset, s.SessionID, h, received)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		member := d.mesh.IsMember(current.Key)
+		if !member && !awaitMember {
 			return
 		}
-		offset = next
-		if matched != nil {
-			if matched.Kind == "human" && ctx.Err() == nil {
-				if err := d.mesh.HumanTurn(ctx, current); err != nil && d.ctx.Err() == nil {
-					slog.Warn("human turn report failed", "error", err)
-				}
+		if member {
+			awaitMember = false
+		}
+		if !confirmed {
+			next, matched, err := scanTranscript(root, file, offset, s.SessionID, h, received)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			offset = next
+			if matched != nil && matched.Kind != "human" {
+				return
+			}
+			confirmed = matched != nil
+		}
+		if confirmed && member && ctx.Err() == nil {
+			if err := d.mesh.HumanTurn(ctx, current); err != nil && d.ctx.Err() == nil {
+				slog.Warn("human turn report failed", "error", err)
 			}
 			return
 		}
