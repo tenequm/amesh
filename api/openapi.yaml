@@ -448,8 +448,8 @@ paths:
         - name: t3Thread
           in: query
           required: false
-          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint and no other Claude session among its ancestors, so a session started inside a T3 thread keeps its own process identity. Lane pipes omit it.
-          schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$'}
+          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint and no other Claude session among its ancestors, so a session started inside a T3 thread keeps its own process identity. While the thread's Claude process is still running, another process reporting the same thread keeps its own process identity too. The pipe omits the parameter when the id does not match the pattern, and retries once without it when the daemon refuses the upgrade with 400. Lane pipes omit it.
+          schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$'}
         - name: reconnect
           in: query
           required: false
