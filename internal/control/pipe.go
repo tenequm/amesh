@@ -56,10 +56,9 @@ func dialPipe(ctx context.Context, socket string, args []string, reconnect bool)
 }
 
 func initialDial(ctx context.Context, dial func(context.Context) (*bufferedConn, error)) (*bufferedConn, error) {
-	deadline := time.Now().Add(10 * time.Second)
-	conn, err := dial(ctx)
-	retry, cancel := context.WithDeadline(ctx, deadline)
+	retry, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	conn, err := dial(ctx)
 	for err != nil {
 		refusal, ok := errors.AsType[localError](err)
 		if !ok || refusal.code != contract.LocalErrorErrorNotInSession {

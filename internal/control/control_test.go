@@ -96,14 +96,14 @@ func TestPipeWaitsForRegistryEntry(t *testing.T) {
 		}
 		return conn.Close()
 	}
-	writeEntry := func(dir string, pid int, ready bool) {
+	writeEntry := func(dir string, pid int, withStatus bool) {
 		t.Helper()
 		start, err := registry.ProcessStart(pid)
 		if err != nil {
 			t.Fatal(err)
 		}
 		entry := map[string]any{"pid": pid, "procStart": start, "sessionId": strconv.Itoa(pid), "name": "lane", "cwd": dir, "messagingSocketPath": "/tmp/inbox.sock", "peerProtocol": 1}
-		if ready {
+		if withStatus {
 			entry["status"] = "idle"
 		}
 		b, err := json.Marshal(entry)
