@@ -199,10 +199,9 @@ func read(dir string, pid int, start string) (Session, error) {
 	if entry.Protocol != 1 {
 		return Session{}, fmt.Errorf("session registry %s: expected peerProtocol 1, got %d", path, entry.Protocol)
 	}
+	// An omitted status stays empty: the mesh reports it as busy, and a lane waits for a real busy edge.
 	var status string
-	if entry.Status == nil {
-		status = "busy"
-	} else if json.Unmarshal(entry.Status, &status) != nil || status == "" {
+	if entry.Status != nil && (json.Unmarshal(entry.Status, &status) != nil || status == "") {
 		return Session{}, fmt.Errorf("session registry %s: invalid status", path)
 	}
 	return Session{

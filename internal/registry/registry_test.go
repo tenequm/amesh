@@ -142,7 +142,7 @@ func TestResolveWithoutStatus(t *testing.T) {
 	r := New([]string{dir})
 	r.lookup = func(pid int) (int, string, error) { return pid - 1, "start", nil }
 	s, err := r.Resolve(t.Context(), 13)
-	if err != nil || s.Key != (Key{12, "start"}) || s.Status != "busy" || s.Name != "child" {
+	if err != nil || s.Key != (Key{12, "start"}) || s.Status != "" || s.Name != "child" {
 		t.Fatal(s, err)
 	}
 }

@@ -207,7 +207,7 @@ func TestLaneNotices(t *testing.T) {
 		b := newBackend(ctx, s, r, func() (string, error) { return "local", nil })
 		defer func() { cancel(); b.Wait() }()
 		p := registry.Session{PID: 11, ProcStart: "p", SessionID: "p", Name: "parent", FromMode: "bypass", SocketPath: "/tmp/cc-socks/11.sock"}
-		child := registry.Session{PID: 12, ProcStart: "c", SessionID: "c", Name: "child", CWD: "/project", SocketPath: "/tmp/cc-socks/12.sock", Status: "idle"}
+		child := registry.Session{PID: 12, ProcStart: "c", SessionID: "c", Name: "child", CWD: "/project", SocketPath: "/tmp/cc-socks/12.sock"}
 		s.put(p)
 		s.put(child)
 		connect := func() {
@@ -228,7 +228,7 @@ func TestLaneNotices(t *testing.T) {
 		s.put(child)
 		connect()
 		advance(3 * time.Second)
-		if len(r.writes) != 1 || !strings.HasPrefix(r.writes[0].Message.Body, "Lane started: child") || r.writes[0].Message.FromMode != "bypass" {
+		if len(r.writes) != 1 || !strings.HasPrefix(r.writes[0].Message.Body, "Lane started: child") || r.writes[0].Message.FromMode != "bypass" || r.idleID != "" {
 			t.Fatal(r.writes)
 		}
 		child.Status = "busy"
