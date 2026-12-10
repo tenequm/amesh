@@ -17,14 +17,15 @@ type Config struct {
 	ClaudeConfigDirs []string
 	CodexHomes       []string
 	CodexBin         string
+	T3Bin            string
 	ExcludeRoots     []string
 	MachineName      string
 	HubURL           string
 }
 
 type Flags struct {
-	codexHomes                                                               *string
-	stateDir, socketPath, configDirs, exclude, machineName, hubURL, codexBin string
+	codexHomes                                                                      *string
+	stateDir, socketPath, configDirs, exclude, machineName, hubURL, codexBin, t3Bin string
 }
 
 func Bind(fs *flag.FlagSet) *Flags {
@@ -48,6 +49,7 @@ func Bind(fs *flag.FlagSet) *Flags {
 		return nil
 	})
 	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery: a command name looked up in PATH, or an absolute or ~/ path")
+	bind(&f.t3Bin, "t3-bin", "AMESH_T3_BIN", "t3", "T3 Code CLI for idle thread delivery: a command name or an absolute or ~/ path")
 	bind(&f.exclude, "exclude", "AMESH_EXCLUDE", "", "colon-separated mesh exclusion roots (empty for none)")
 	bind(&f.machineName, "machine-name", "AMESH_MACHINE_NAME", "", "enrolled machine name")
 	bind(&f.hubURL, "hub-url", "AMESH_HUB_URL", "", "hub API base including /peer (empty: same-machine peers only)")
@@ -121,15 +123,11 @@ func (f *Flags) Resolve() (Config, error) {
 	if err != nil {
 		return Config{}, fmt.Errorf("codex-homes: %w", err)
 	}
-	switch {
-	case f.codexBin == "":
-		return Config{}, errors.New("codex-bin: empty command")
-	case strings.HasPrefix(f.codexBin, "~") || strings.ContainsRune(f.codexBin, '/'):
-		if c.CodexBin, err = absolute(f.codexBin); err != nil {
-			return Config{}, fmt.Errorf("codex-bin: %w", err)
-		}
-	default:
-		c.CodexBin = f.codexBin
+	if c.CodexBin, err = command(f.codexBin); err != nil {
+		return Config{}, fmt.Errorf("codex-bin: %w", err)
+	}
+	if c.T3Bin, err = command(f.t3Bin); err != nil {
+		return Config{}, fmt.Errorf("t3-bin: %w", err)
 	}
 	if f.exclude != "" {
 		if c.ExcludeRoots, err = paths(f.exclude); err != nil {
@@ -148,4 +146,14 @@ func (f *Flags) Resolve() (Config, error) {
 	}
 	c.HubURL = strings.TrimRight(c.HubURL, "/")
 	return c, nil
+}
+
+func command(s string) (string, error) {
+	if s == "" {
+		return "", errors.New("empty command")
+	}
+	if strings.HasPrefix(s, "~") || strings.ContainsRune(s, '/') {
+		return absolute(s)
+	}
+	return s, nil
 }

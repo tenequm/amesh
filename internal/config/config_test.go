@@ -20,7 +20,7 @@ func flags(t *testing.T, args ...string) *Flags {
 
 func cleanEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_CODEX_BIN", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
+	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_CODEX_BIN", "AMESH_T3_BIN", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
@@ -38,7 +38,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.StateDir != "/home/test/.local/state/amesh" || c.SocketPath != c.StateDir+"/amesh.sock" ||
-		!slices.Equal(c.ClaudeConfigDirs, []string{"/home/test/.claude"}) || !slices.Equal(c.CodexHomes, []string{"/home/test/.codex"}) || len(c.ExcludeRoots) != 0 || c.HubURL != "" {
+		!slices.Equal(c.ClaudeConfigDirs, []string{"/home/test/.claude"}) || !slices.Equal(c.CodexHomes, []string{"/home/test/.codex"}) || len(c.ExcludeRoots) != 0 || c.HubURL != "" || c.T3Bin != "t3" {
 		t.Fatalf("unexpected paths: %+v", c)
 	}
 }
@@ -58,6 +58,19 @@ func TestEnvironmentAndFlagPrecedence(t *testing.T) {
 	if c.MachineName != "server" || c.StateDir != "/state" || c.SocketPath != "/run/custom.sock" || c.HubURL != "http://localhost:3001/peer" ||
 		!slices.Equal(c.ClaudeConfigDirs, []string{"/home/test/.claude", "/home/test/work/.claude-config"}) || !slices.Equal(c.ExcludeRoots, []string{"/one", "/two"}) {
 		t.Fatalf("unexpected config: %+v", c)
+	}
+}
+
+func TestT3Bin(t *testing.T) {
+	t.Setenv("HOME", "/home/test")
+	t.Setenv("AMESH_T3_BIN", "~/bin/t3")
+	c, err := flags(t).Resolve()
+	if err != nil || c.T3Bin != "/home/test/bin/t3" {
+		t.Fatal(c.T3Bin, err)
+	}
+	c, err = flags(t, "-t3-bin", "t3-preview").Resolve()
+	if err != nil || c.T3Bin != "t3-preview" {
+		t.Fatal(c.T3Bin, err)
 	}
 }
 
@@ -132,6 +145,7 @@ func TestMalformedConfig(t *testing.T) {
 		"AMESH_EXCLUDE":            "/a::/b",
 		"AMESH_CODEX_HOMES":        "/valid:relative",
 		"AMESH_CODEX_BIN":          "bin/codex",
+		"AMESH_T3_BIN":             "bin/t3",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(name, value)

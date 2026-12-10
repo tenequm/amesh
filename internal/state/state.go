@@ -11,8 +11,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tenequm/amesh/internal/contract"
 	"golang.org/x/sys/unix"
 )
+
+const ThreadMessage = "thread-message"
 
 const (
 	recordFile = "delivered.json"
@@ -36,7 +39,15 @@ type Registration struct {
 	Project    string `json:"project,omitempty"`
 }
 
+type T3Member struct {
+	ID        string                          `json:"id"`
+	CWD       string                          `json:"cwd"`
+	IdleSince time.Time                       `json:"idleSince,omitzero"`
+	Session   contract.SessionRegisterRequest `json:"session"`
+}
+
 type Member struct {
+	T3           T3Member     `json:"t3,omitzero"`
 	ThreadID     string       `json:"threadId,omitempty"`
 	Registration Registration `json:"registration,omitzero"`
 	ConfigDir    string       `json:"configDir,omitempty"`
@@ -221,7 +232,7 @@ func (s *Store) BeginWrite(log, id, session string, expiresAt time.Time, kind st
 	}
 	prior, exists := s.data.IDs[id]
 	exists = exists && prior.Expires > now.UnixNano()
-	if kind != "message" && kind != "notice" {
+	if kind != "message" && kind != ThreadMessage && kind != "notice" {
 		return false, errors.New("invalid entry kind")
 	}
 	if exists {

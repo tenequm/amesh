@@ -55,6 +55,14 @@ In that config directory's `settings.json`:
 
 The `PreToolUse` hook keeps the mesh tools away from subagents. The `UserPromptSubmit` hook tells the daemon when a person typed in a session, which resets the hop limit of that session's conversations. If you run Claude Code with more than one config directory (`CLAUDE_CONFIG_DIR`), list them all in `AMESH_CLAUDE_CONFIG_DIRS`.
 
+### T3 Code threads
+
+When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint and only when no other Claude session is an ancestor of the caller, because a Claude session started inside a T3 thread inherits the variable. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
+
+A running Claude process receives peer messages on its native socket. After the daemon observes its exit, the thread stays listed as `idle` for 24 hours, matching the hub queue lifetime. During this window, amesh passes the same peer envelope and reply instructions to `t3 thread send <threadId> -` on stdin. A successful send means T3 Code queued the turn. Reattaching the thread clears its idle deadline. Claude sessions without a reported thread ID follow the usual process lifetime.
+
+Set `AMESH_T3_BIN` if the daemon's service cannot locate the T3 CLI on its `PATH`. If T3 Code uses a custom data directory, set `T3CODE_HOME` in the daemon's environment so the CLI reaches the same threads.
+
 ## Connect Codex
 
 Add a user-scope MCP server in the Codex configuration:
@@ -99,6 +107,7 @@ Flags override environment variables. Global flags go before the subcommand. `da
 | `-socket-path` | `AMESH_SOCKET_PATH` | `amesh.sock` in the state directory |
 | `-claude-config-dirs` | `AMESH_CLAUDE_CONFIG_DIRS` | `~/.claude` |
 | `-codex-homes` | `AMESH_CODEX_HOMES` | `CODEX_HOME` if absolute, otherwise `~/.codex` |
+| `-t3-bin` | `AMESH_T3_BIN` | `t3`, looked up in `PATH` |
 | `-codex-bin` | `AMESH_CODEX_BIN` | `codex`, looked up in `PATH` |
 | `-exclude` | `AMESH_EXCLUDE` | No exclusion roots |
 | `-machine-name` | `AMESH_MACHINE_NAME` | Empty until you enroll |

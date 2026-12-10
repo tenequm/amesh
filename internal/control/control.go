@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,8 +51,9 @@ type daemon struct {
 }
 
 type registration struct {
-	key    registry.Key
-	parent string
+	t3Thread string
+	key      registry.Key
+	parent   string
 }
 
 type peerPID struct{}
@@ -158,6 +160,8 @@ func (d *daemon) meshExcluded(s registry.Session) bool {
 	return s.MeshExcluded(d.cfg.ExcludeRoots)
 }
 
+var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$`)
+
 func mode(r *http.Request) (string, bool, error) {
 	if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.ProtoMinor != 1 || !strings.EqualFold(r.Header.Get("Upgrade"), "mcp-stdio") || !headerToken(r.Header.Values("Connection"), "Upgrade") {
 		return "", false, errors.New("expected an HTTP/1.1 mcp-stdio upgrade")
@@ -167,12 +171,15 @@ func mode(r *http.Request) (string, bool, error) {
 		return "", false, err
 	}
 	for k := range q {
-		if k != "arg" && k != "reconnect" {
+		if k != "arg" && k != "reconnect" && k != "t3Thread" {
 			return "", false, fmt.Errorf("unknown parameter %q", k)
 		}
 	}
 	if v, ok := q["reconnect"]; ok && (len(v) != 1 || v[0] != "1") {
 		return "", false, errors.New("invalid reconnect parameter")
+	}
+	if ids, ok := q["t3Thread"]; ok && (len(ids) != 1 || !t3ThreadID.MatchString(ids[0]) || q.Has("arg")) {
+		return "", false, errors.New("invalid T3 thread id")
 	}
 	args := q["arg"]
 	if len(args) == 0 {
@@ -262,6 +269,14 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if id := r.URL.Query().Get("t3Thread"); id != "" && parent == "" && codex == nil && s.Entrypoint == "t3-code" {
+		// A Claude session started inside a T3 thread inherits its entrypoint and thread id, so only a top-level process may claim the thread.
+		if nested, e := d.registry.Nested(r.Context(), s.PID); e == nil && !nested {
+			s.T3ThreadID = id
+		} else {
+			log.Info("T3 thread id ignored", "nested", nested, "error", e)
+		}
+	}
 	var handle io.Closer
 	if parent == "" && (codex == nil || s.Codex) {
 		handle, err = d.mesh.Connect(r.Context(), s)
@@ -289,7 +304,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
 	defer stop()
-	reg := &registration{s.Key, parent}
+	reg := &registration{key: s.Key, parent: parent, t3Thread: s.T3ThreadID}
 	d.mu.Lock()
 	d.pipes[reg] = struct{}{}
 	d.mu.Unlock()

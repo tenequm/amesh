@@ -58,7 +58,8 @@ func (d *daemon) status(w http.ResponseWriter, r *http.Request) {
 	for reg := range d.pipes {
 		s := byKey[reg.key]
 		key := reg.key.MeshKey()
-		if s.Codex {
+		if s.Codex || reg.t3Thread != "" {
+			s.T3ThreadID = reg.t3Thread
 			key = s.MeshKey()
 		}
 		pipes = append(pipes, pipeStatus{key, s.Name, s.SessionID, s.ConfigDir, reg.parent})

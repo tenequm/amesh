@@ -206,6 +206,9 @@ paths:
       description: |-
         Idempotent. Sent when a session's mesh pipe connects, and again whenever its registry
         entry changes (`/rename` changes `name`, `/clear` changes `sessionId`; the key stays).
+        A T3 Code mesh member keeps its registration across Claude process restarts. On exit
+        it stays idle for 24 hours from the first observed absence. The daemon ends it at
+        expiry. Reattachment with unchanged registration fields needs no additional PUT.
         Registering an ended key revives it and reopens its endpoints.
       requestBody:
         required: true
@@ -442,6 +445,11 @@ paths:
             lane:
               summary: amesh mcp --parent <parent session id>
               dataValue: ['--parent', '4b0f3c2d-1e9a-4c8b-a7d6-5e4f3a2b1c0d']
+        - name: t3Thread
+          in: query
+          required: false
+          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint and no other Claude session among its ancestors, so a session started inside a T3 thread keeps its own process identity. Lane pipes omit it.
+          schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$'}
         - name: reconnect
           in: query
           required: false
@@ -765,7 +773,7 @@ components:
       type: string
       pattern: '^pm_[A-Za-z0-9_-]{22}$'
     SessionKey:
-      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). Codex hashes its canonical thread UUID text with SHA-256. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places Codex outside the kernel PID range.'
+      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). For a T3 Code mesh pipe reporting its thread ID, hash the ASCII bytes t3, one zero byte, and the thread ID with SHA-256 instead. Codex hashes its canonical thread UUID text with SHA-256. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places thread-derived keys outside the kernel PID range.'
       type: string
       pattern: '^[1-9][0-9]{0,9}-[0-9a-f]{8}$'
     EndpointId:
@@ -990,7 +998,7 @@ components:
         nameSource: {type: string, description: 'user or derived (open set).'}
         project: {type: string, description: 'The project name (contract.md section 7).'}
         status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "The registry's status at registration; waiting and others map to busy. Later changes travel in the heartbeat (A2)."}
-        entrypoint: {type: string, description: 'cli, sdk-cli or codex (open set).'}
+        entrypoint: {type: string, description: 'cli, sdk-cli, t3-code or codex (open set).'}
         claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex thread."}
         startedAt: {$ref: '#/components/schemas/Ms'}
     SessionInfo:
@@ -1170,7 +1178,9 @@ components:
       description: |-
         queued (stored at the hub); sent (the receiving daemon's heartbeat cursor passed it, or any later report for it arrived, D39);
         accepted (written to the inbox, no negative receipt within acceptWindowMs; for an agent
-        target, written into its hub session, A2; for Codex, acknowledged by turn/start or thread/queue/add; final); held (Claude Code holds it for
+        target, written into its hub session, A2; for Codex, acknowledged by turn/start or thread/queue/add;
+        for an idle hosted T3 thread, queued by a successful t3 thread send with the native
+        user envelope on stdin; final); held (Claude Code holds it for
         approval); delivered, denied, expired (final, from a hold); refused (the session
         refuses peers; final); dropped (with a reason; final); unknown (written into the inbox and
         still open when the daemon restarted; final, never told, D25). Open set: an unknown state
@@ -1727,7 +1737,7 @@ components:
       required: [message]
       additionalProperties: false
     McpListPeersResult:
-      description: Hub agents and remote sessions from the hub directory, plus other live local mesh members with assigned addresses. The caller is omitted.
+      description: Hub agents and remote sessions from the hub directory, plus other local mesh members with assigned addresses, including retained idle T3 threads. The caller is omitted.
       type: object
       required: [you, peers]
       properties:

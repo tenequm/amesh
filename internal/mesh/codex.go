@@ -17,6 +17,7 @@ import (
 	"github.com/tenequm/amesh/internal/mcpserver"
 	"github.com/tenequm/amesh/internal/registry"
 	"github.com/tenequm/amesh/internal/relay"
+	"github.com/tenequm/amesh/internal/state"
 )
 
 type threadDelivery interface {
@@ -119,34 +120,44 @@ func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.D
 	switch {
 	case err == nil || ctx.Err() != nil:
 	case errors.Is(err, codex.ErrUnconfirmed):
-		slog.Warn("codex delivery unconfirmed", "session", s.MeshKey(), "id", d.ID, "error", err)
+		slog.Warn("thread delivery unconfirmed", "session", s.MeshKey(), "id", d.ID, "error", err)
 	default:
-		slog.Warn("codex delivery failed", "session", s.MeshKey(), "id", d.ID, "error", err)
+		slog.Warn("thread delivery failed", "session", s.MeshKey(), "id", d.ID, "error", err)
 	}
 	return queued, err
 }
 
 func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
-	content, err := d.ThreadText()
+	render := d.ThreadText
+	if idleT3(s) {
+		render = d.NativeText
+	}
+	content, err := render()
 	if err != nil {
 		return false, err
 	}
-	kind := "message"
+	kind := state.ThreadMessage
 	if d.Notice {
 		kind = "notice"
 	}
 	app := b.threads[s.ConfigDir]
-	if app == nil {
+	if !idleT3(s) && app == nil {
 		return false, errors.New("unknown Codex home")
 	}
 	claimed, err := b.store.BeginWrite(d.Log, d.ID, d.Session, time.Now().Add(relay.Retention), kind)
 	if !claimed || err != nil {
 		return false, err
 	}
-	queued, err := app.Deliver(ctx, s.SessionID, d.ID, content, func() bool {
-		current, ok, e := b.liveSession(ctx, s.MeshKey())
-		return ok && e == nil && current.Key == s.Key && current.ConfigDir == s.ConfigDir
-	})
+	var queued bool
+	if idleT3(s) {
+		err = b.queueT3(ctx, s.T3ThreadID, content)
+		queued = err == nil
+	} else {
+		queued, err = app.Deliver(ctx, s.SessionID, d.ID, content, func() bool {
+			current, ok, e := b.liveSession(ctx, s.MeshKey())
+			return ok && e == nil && current.Key == s.Key && current.ConfigDir == s.ConfigDir
+		})
+	}
 	if err != nil {
 		if !errors.Is(err, codex.ErrUnconfirmed) {
 			err = errors.Join(err, b.store.ForgetWrite(d.Log, d.ID))
