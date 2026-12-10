@@ -179,7 +179,7 @@ func (m admissionMesh) Connect(_ context.Context, s registry.Session) (io.Closer
 
 func TestPipeReportsT3Thread(t *testing.T) {
 	t.Chdir(t.TempDir())
-	t.Setenv("T3CODE_THREAD_ID", "thread-one")
+	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")
 	dir, key := liveEntry(t)
 	mesh := admissionMesh{admitted: make(chan registry.Session, 1)}
 	d := daemon{ctx: t.Context(), registry: registry.New([]string{dir}), mesh: mesh, pipes: make(map[*registration]struct{})}
@@ -212,8 +212,8 @@ func TestPipeReportsT3Thread(t *testing.T) {
 	if err = os.WriteFile(path, entry, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	check("thread-one", false)
-	check("thread-one", true)
+	check("mcp:00000000-0000-4000-8000-000000000001", false)
+	check("mcp:00000000-0000-4000-8000-000000000001", true)
 	ppid := os.Getppid()
 	start, err := registry.ProcessStart(ppid)
 	if err != nil {

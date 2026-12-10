@@ -160,7 +160,8 @@ func (d *daemon) meshExcluded(s registry.Session) bool {
 	return s.MeshExcluded(d.cfg.ExcludeRoots)
 }
 
-var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,199}$`)
+// T3 Code ids are UUIDs, prefixed "mcp:" for threads its tools start.
+var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$`)
 
 func mode(r *http.Request) (string, bool, error) {
 	if r.Method != http.MethodGet || r.ProtoMajor != 1 || r.ProtoMinor != 1 || !strings.EqualFold(r.Header.Get("Upgrade"), "mcp-stdio") || !headerToken(r.Header.Values("Connection"), "Upgrade") {
