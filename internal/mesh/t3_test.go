@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/tenequm/amesh/internal/codex"
 	"github.com/tenequm/amesh/internal/config"
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/hub"
@@ -320,5 +322,30 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 	}
 	if got := <-reports; got.State != "dropped" || value(got.Reason) != contract.DropReasonRouteFailed {
 		t.Fatal(got)
+	}
+}
+
+func TestQueueT3Outcomes(t *testing.T) {
+	var b Backend
+	dir := t.TempDir()
+	run := func(name, script string) error {
+		t.Helper()
+		b.cfg.T3Bin = filepath.Join(dir, name)
+		if err := os.WriteFile(b.cfg.T3Bin, []byte("#!/bin/sh\ncat > /dev/null\n"+script+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return b.queueT3(t.Context(), "thread-one", "example")
+	}
+	if err := run("stderr-held", "sleep 3 >&2 &"); err != nil {
+		t.Fatal("a successful send with stderr held open failed:", err)
+	}
+	if err := run("signaled", "kill -TERM $$"); !errors.Is(err, codex.ErrUnconfirmed) {
+		t.Fatal("a signaled CLI was treated as a definite failure:", err)
+	}
+	if err := run("chatty", "head -c 4096 /dev/zero | tr '\\0' x >&2; exit 1"); err == nil || len(err.Error()) > 1100 {
+		t.Fatal("unbounded stderr in the refusal:", err)
+	}
+	if err := b.queueT3(t.Context(), "-flag", "example"); err == nil {
+		t.Fatal("an invalid thread id reached the CLI")
 	}
 }
