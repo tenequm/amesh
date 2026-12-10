@@ -100,7 +100,7 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 		}
 		offset = next
 		if matched != nil {
-			if matched.Kind == "human" && ctx.Err() == nil {
+			if humanOrigin(*matched, current) && ctx.Err() == nil {
 				if err := d.mesh.HumanTurn(ctx, current); err != nil && d.ctx.Err() == nil {
 					slog.Warn("human turn report failed", "error", err)
 				}
@@ -113,6 +113,12 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+}
+
+// humanOrigin trusts an unattributed prompt only from T3 Code, which writes its user's prompts with no origin;
+// SDK lanes driven by other agents write the same, so they still need an explicit human origin.
+func humanOrigin(o origin, s registry.Session) bool {
+	return o.Kind == "human" || (o.Kind == "" && s.Entrypoint == "t3-code")
 }
 
 // Consume complete JSONL records only. Claude can append the rest of a row between polls.

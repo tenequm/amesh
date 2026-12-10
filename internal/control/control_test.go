@@ -715,3 +715,22 @@ func TestPipeReportsLostFinalInput(t *testing.T) {
 		t.Fatalf("forward returned stop=%t err=%v, want stop=true err=EPIPE", stop, err)
 	}
 }
+
+func TestHumanOriginTrustsUnattributedT3CodePrompts(t *testing.T) {
+	for _, c := range []struct {
+		kind, entrypoint string
+		want             bool
+	}{
+		{"human", "cli", true},
+		{"human", "sdk-ts", true},
+		{"", "t3-code", true},
+		{"", "cli", false},
+		{"", "sdk-ts", false},
+		{"peer", "t3-code", false},
+		{"task-notification", "t3-code", false},
+	} {
+		if got := humanOrigin(origin{Kind: c.kind}, registry.Session{Entrypoint: c.entrypoint}); got != c.want {
+			t.Errorf("humanOrigin(%q, %q) = %v, want %v", c.kind, c.entrypoint, got, c.want)
+		}
+	}
+}

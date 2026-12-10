@@ -504,7 +504,9 @@ paths:
         - `UserPromptSubmit` (async hook): a prompt starting with any `NotHumanPromptPrefixes`
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
-          on that prompt's row; no row by the session's end means no report) before it posts
+          on that prompt's row, or no origin at all when the session's entrypoint is `t3-code`,
+          which writes its user's prompts without one; no row by the session's end means no
+          report) before it posts
           `POST /peer/sessions/{key}/human`.
         - `PreToolUse` on `mcp__amesh__.*` (D33, D34): with `agent_id` (a
           subagent) the answer is `200` with the deny; without it `204`.
