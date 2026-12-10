@@ -98,7 +98,10 @@ func (b *Backend) persist(key string, m member) error {
 		row.ThreadID = m.session.SessionID
 	}
 	if m.session.T3ThreadID != "" {
-		row.T3 = state.T3Member{ID: m.session.T3ThreadID, CWD: m.session.CWD, IdleSince: m.idleSince, Session: registration(m.session)}
+		s := m.session
+		row.T3 = state.T3Member{ID: s.T3ThreadID, CWD: s.CWD, IdleSince: m.idleSince, Session: state.T3Session{
+			SessionID: s.SessionID, Name: s.Name, NameSource: s.NameSource, Project: s.Project, Entrypoint: s.Entrypoint, ClaudeCode: s.Version, StartedAt: s.StartedAt,
+		}}
 	}
 	return b.store.PutMember(row)
 }

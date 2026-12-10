@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tenequm/amesh/internal/contract"
 	"golang.org/x/sys/unix"
 )
 
@@ -39,11 +38,22 @@ type Registration struct {
 	Project    string `json:"project,omitempty"`
 }
 
+// Status is left out: restore derives it, and storing it would rewrite the file on every busy and idle flip.
+type T3Session struct {
+	SessionID  string `json:"sessionId,omitempty"`
+	Name       string `json:"name,omitempty"`
+	NameSource string `json:"nameSource,omitempty"`
+	Project    string `json:"project,omitempty"`
+	Entrypoint string `json:"entrypoint,omitempty"`
+	ClaudeCode string `json:"claudeCode,omitempty"`
+	StartedAt  int64  `json:"startedAt,omitempty"`
+}
+
 type T3Member struct {
-	ID        string                          `json:"id"`
-	CWD       string                          `json:"cwd"`
-	IdleSince time.Time                       `json:"idleSince,omitzero"`
-	Session   contract.SessionRegisterRequest `json:"session"`
+	ID        string    `json:"id"`
+	CWD       string    `json:"cwd"`
+	IdleSince time.Time `json:"idleSince,omitzero"`
+	Session   T3Session `json:"session"`
 }
 
 type Member struct {

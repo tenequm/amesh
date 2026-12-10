@@ -79,6 +79,15 @@ func TestT3Membership(t *testing.T) {
 		t.Fatal(err)
 	}
 	probe("busy")
+	saved, err := os.ReadFile(filepath.Join(b.cfg.StateDir, "delivered.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	(*r)[0].Status = "idle"
+	probe("idle")
+	if again, e := os.ReadFile(filepath.Join(b.cfg.StateDir, "delivered.json")); e != nil || string(again) != string(saved) {
+		t.Fatal("a status change rewrote the state file", e)
+	}
 	b.localHops[[2]string{"other", key}] = 3
 	*r = nil
 	probe("idle")
