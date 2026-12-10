@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -156,12 +157,6 @@ func TestPipeWaitsForRegistryEntry(t *testing.T) {
 		t.Fatalf("ready pipe: %v: %s", err, output)
 	}
 	writeEntry(seat, os.Getppid(), false)
-	select {
-	case err := <-first:
-		t.Fatalf("first pipe returned before status was written: %v", err)
-	case <-time.After(250 * time.Millisecond):
-	}
-	writeEntry(seat, os.Getppid(), true)
 	if err := <-first; err != nil {
 		t.Fatalf("original pipe: %v", err)
 	}
@@ -187,6 +182,38 @@ func TestUnregisteredPipeRefusedAfterBound(t *testing.T) {
 		}
 		if got := logs.String(); strings.Count(got, "pipe upgrade refused") != 1 || !strings.Contains(got, fmt.Sprintf("pid=%d", os.Getpid())) || !strings.Contains(got, "no live Claude session") {
 			t.Fatal(got)
+		}
+	})
+}
+
+func TestInitialDialBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		refusal := localError{contract.LocalErrorErrorNotInSession, "try inside a session"}
+		attempts := 0
+		start := time.Now()
+		_, err := initialDial(t.Context(), func(ctx context.Context) (*bufferedConn, error) {
+			attempts++
+			if attempts == 1 {
+				time.Sleep(3 * time.Second)
+				return nil, refusal
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if !errors.Is(err, refusal) || err.Error() != refusal.Error() || attempts != 2 || time.Since(start) != 10*time.Second {
+			t.Fatal(attempts, time.Since(start), err)
+		}
+
+		for _, terminal := range []error{
+			os.ErrNotExist,
+			localError{contract.LocalErrorErrorExcluded, refusal.message},
+			localError{contract.LocalErrorErrorBadRequest, refusal.message},
+		} {
+			start := time.Now()
+			_, err := initialDial(t.Context(), func(context.Context) (*bufferedConn, error) { return nil, terminal })
+			if !errors.Is(err, terminal) || time.Since(start) != 0 {
+				t.Fatal(time.Since(start), err)
+			}
 		}
 	})
 }
@@ -244,6 +271,46 @@ func TestPipeForwardsArgvAndBytes(t *testing.T) {
 	}
 	if err = <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPipeRetriesInitialNotInSession(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const socket = "initial.sock"
+	ln, err := listen(t.Context(), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts atomic.Int32
+	server := http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Has("reconnect") || !slices.Equal(r.URL.Query()["arg"], []string{"--parent", "parent"}) {
+			t.Errorf("unexpected query %q", r.URL.RawQuery)
+		}
+		if attempts.Add(1) == 1 {
+			reject(w, http.StatusForbidden, contract.LocalErrorErrorNotInSession, "registry entry unavailable")
+			return
+		}
+		conn, rw, hijackErr := http.NewResponseController(w).Hijack()
+		if hijackErr != nil {
+			t.Error(hijackErr)
+			return
+		}
+		defer conn.Close()
+		if _, writeErr := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\n"); writeErr != nil {
+			t.Error(writeErr)
+			return
+		}
+		if _, copyErr := io.Copy(conn, rw.Reader); copyErr != nil {
+			t.Error(copyErr)
+		}
+	})}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped })
+	var out bytes.Buffer
+	err = Pipe(t.Context(), socket, []string{"--parent", "parent"}, strings.NewReader("initialize\n"), &out)
+	if err != nil || out.String() != "initialize\n" {
+		t.Fatal(out.String(), err)
 	}
 }
 
@@ -339,6 +406,26 @@ func (humanBackend) OwnsRelay(addr string) bool { return addr == "uds:/tmp/amesh
 func (b humanBackend) HumanTurn(_ context.Context, s registry.Session) error {
 	b.human <- s
 	return nil
+}
+
+func TestFirstPromptHookWithoutStatus(t *testing.T) {
+	dir, key := liveEntry(t)
+	path := filepath.Join(dir, "sessions", strconv.Itoa(key.PID)+".json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, bytes.Replace(raw, []byte(`,"status":"idle"`), nil, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := daemon{ctx: t.Context(), registry: registry.New([]string{dir}), mesh: humanBackend{member: key}}
+	ctx := context.WithValue(t.Context(), peerPID{}, key.PID)
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/amesh/hooks", strings.NewReader(`{"hook_event_name":"UserPromptSubmit","session_id":"id","prompt":"hello"}`))
+	w := httptest.NewRecorder()
+	d.hook(w, r)
+	if w.Code != http.StatusAccepted {
+		t.Fatal(w.Code, w.Body.String())
+	}
 }
 
 func TestHookGuardAndHumanTurns(t *testing.T) {
@@ -635,7 +722,7 @@ func TestReconnectedPipeReturnsRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		_, err := redial(t.Context(), func(context.Context) (*bufferedConn, error) {
-			return nil, localError("amesh is turned off for this directory.")
+			return nil, localError{contract.LocalErrorErrorExcluded, "amesh is turned off for this directory."}
 		})
 		if _, ok := errors.AsType[localError](err); !ok || time.Since(start) != 250*time.Millisecond {
 			t.Fatal(err)

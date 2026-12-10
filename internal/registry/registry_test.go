@@ -128,6 +128,25 @@ func TestStartupChecksNativeInbox(t *testing.T) {
 	}
 }
 
+func TestResolveWithoutStatus(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, 12, "start", "child", "child")
+	path := filepath.Join(dir, "sessions", "12.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, bytes.Replace(raw, []byte(`,"status":"idle"`), nil, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New([]string{dir})
+	r.lookup = func(pid int) (int, string, error) { return pid - 1, "start", nil }
+	s, err := r.Resolve(t.Context(), 13)
+	if err != nil || s.Key != (Key{12, "start"}) || s.Status != "busy" || s.Name != "child" {
+		t.Fatal(s, err)
+	}
+}
+
 func TestIncompleteAndMalformedEntries(t *testing.T) {
 	dir, healthyDir := t.TempDir(), t.TempDir()
 	fixture(t, healthyDir, 11, "start", "healthy", "healthy")
@@ -138,17 +157,20 @@ func TestIncompleteAndMalformedEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	withoutStatus := bytes.Replace(complete, []byte(`,"status":"idle"`), nil, 1)
 	for _, tc := range []struct {
 		name     string
 		content  []byte
 		notReady bool
 	}{
-		{"missing status", bytes.Replace(complete, []byte(`,"status":"idle"`), nil, 1), true},
+		{"missing status and protocol", bytes.Replace(withoutStatus, []byte(`"peerProtocol":1,`), nil, 1), false},
 		{"empty", nil, true},
 		{"truncated", complete[:len(complete)-1], true},
 		{"invalid syntax", []byte(`{"pid":!}`), false},
 		{"incompatible schema", []byte(`{"newFormat":true}`), false},
 		{"invalid status", bytes.Replace(complete, []byte(`"idle"`), []byte("null"), 1), false},
+		{"empty status", bytes.Replace(complete, []byte(`"idle"`), []byte(`""`), 1), false},
+		{"non-string status", bytes.Replace(complete, []byte(`"idle"`), []byte("42"), 1), false},
 		{"trailing data", append(bytes.Clone(complete), '{'), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

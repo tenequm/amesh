@@ -186,9 +186,6 @@ func read(dir string, pid int, start string) (Session, error) {
 	if entry.PID != pid || entry.ProcStart != start {
 		return Session{}, errStaleProcess
 	}
-	if entry.Status == nil {
-		return Session{}, fmt.Errorf("%w: missing status in %s", errNotReady, path)
-	}
 	for _, field := range []struct{ name, value string }{
 		{"sessionId", entry.SessionID}, {"name", entry.Name}, {"cwd", entry.CWD}, {"messagingSocketPath", entry.SocketPath},
 	} {
@@ -203,7 +200,9 @@ func read(dir string, pid int, start string) (Session, error) {
 		return Session{}, fmt.Errorf("session registry %s: expected peerProtocol 1, got %d", path, entry.Protocol)
 	}
 	var status string
-	if json.Unmarshal(entry.Status, &status) != nil || status == "" {
+	if entry.Status == nil {
+		status = "busy"
+	} else if json.Unmarshal(entry.Status, &status) != nil || status == "" {
 		return Session{}, fmt.Errorf("session registry %s: invalid status", path)
 	}
 	return Session{

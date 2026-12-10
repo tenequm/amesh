@@ -422,7 +422,9 @@ paths:
         arguments: none for the mesh mode, `--parent <id>` for the lane mode, both under the one
         name `amesh` (D33). The daemon identifies
         the session from the connection's kernel peer pid (contract.md section 16) at the
-        upgrade and again on every tool call.
+        upgrade and again on every tool call. An otherwise complete Claude Code registry entry
+        may omit `status`. The daemon uses `busy` until the registry supplies a status.
+        An explicit `status` must be a nonempty string.
       security: []
       parameters:
         - name: arg
@@ -476,8 +478,10 @@ paths:
         '403':
           description: |-
             The caller is not a Claude Code session, or it is a mesh pipe in an excluded
-            directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`. The pipe prints `message` to stderr and exits 1, so the session has no
-            amesh tools.
+            directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`.
+            On an initial `not_in_session` refusal, the pipe retries with the original arguments
+            for up to 10 seconds from the first dial. On exhaustion or an `excluded` refusal,
+            the pipe prints `message` to stderr and exits 1.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LocalError'}
@@ -989,7 +993,7 @@ components:
         name: {type: string, description: "The registry's name, before address normalisation."}
         nameSource: {type: string, description: 'user or derived (open set).'}
         project: {type: string, description: 'The project name (contract.md section 7).'}
-        status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "The registry's status at registration; waiting and others map to busy. Later changes travel in the heartbeat (A2)."}
+        status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "An omitted registry status defaults to busy. Of explicit statuses, idle maps to idle and other nonempty strings map to busy. Later changes travel in the heartbeat (A2)."}
         entrypoint: {type: string, description: 'cli, sdk-cli or codex (open set).'}
         claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex thread."}
         startedAt: {$ref: '#/components/schemas/Ms'}
@@ -1993,8 +1997,8 @@ components:
           c3n-MHUOLraqLSy4lX8rIw
           deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIC7HTuRwlO4z-9CNzSrtBKH8cARcYNE1VBjt63yGEhPvAiEAvlvMco8QTTH0SBdGYskcPIM329dhplcrauloiyUEBCE
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIC7HTuRwlO4z-9CNzSrtBKH8cARcYNE1VBjt63yGEhPvAiEAvlvMco8QTTH0SBdGYskcPIM329dhplcrauloiyUEBCE
+        signature: MEUCIHVvyai54S0UcRk3GFQXGPJ6SkNsLB9GcjbPwXDBE6DzAiEAlCmAKX80LBeR2-m31XutCvQ7a0fgJCyUoTowD0nkZo4
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIHVvyai54S0UcRk3GFQXGPJ6SkNsLB9GcjbPwXDBE6DzAiEAlCmAKX80LBeR2-m31XutCvQ7a0fgJCyUoTowD0nkZo4
         signatureValid: true
     sigEventsConnect:
       summary: 'Valid, GET /peer/events'
@@ -2018,8 +2022,8 @@ components:
           gDZl6DWT3atXh6Z_x2AT1A
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIA1LEXmvulTPqH_q1vMvPfT5xCE75fzgACJRu-xyq4WiAiEAw-OCC3gfaOjBT7aHOqnZzZtSYPgdrZjyQfUOqE0OXFU
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIA1LEXmvulTPqH_q1vMvPfT5xCE75fzgACJRu-xyq4WiAiEAw-OCC3gfaOjBT7aHOqnZzZtSYPgdrZjyQfUOqE0OXFU
+        signature: MEUCIQCHphJtPO1BipXLLJ0335epxeL-VKgefbrU0ByZqWeYNQIgKPqPwO-9yyxW9o8u5xWdfdocRrUmNwYUVbSpecS895k
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIQCHphJtPO1BipXLLJ0335epxeL-VKgefbrU0ByZqWeYNQIgKPqPwO-9yyxW9o8u5xWdfdocRrUmNwYUVbSpecS895k
         signatureValid: true
     sigGetPeersFilter:
       summary: 'Valid, GET /peer/peers with a filter'
@@ -2043,8 +2047,8 @@ components:
           4eIavNJcFsJcPJOWdcqsfg
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQC2hLtVm3n1NZuGzoZ1_9KvqmNHq9Cl29V8O3fhEPVPcgIhAOtLlTX-9dIHZBGIQqcC_LDKx8M55_YL6UwwfRZ3D4Lm
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQC2hLtVm3n1NZuGzoZ1_9KvqmNHq9Cl29V8O3fhEPVPcgIhAOtLlTX-9dIHZBGIQqcC_LDKx8M55_YL6UwwfRZ3D4Lm
+        signature: MEQCIHFzw4s9xM3ZKyYRxQAaoDqfRipublPb5PlClyRc_vVDAiAdyBVfPKENeEXwYY_4Jrk3yNllLnD0EZy084NkCFHsXw
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEQCIHFzw4s9xM3ZKyYRxQAaoDqfRipublPb5PlClyRc_vVDAiAdyBVfPKENeEXwYY_4Jrk3yNllLnD0EZy084NkCFHsXw
         signatureValid: true
     sigPostMessage:
       summary: 'Valid, POST /peer/messages'
@@ -2068,8 +2072,8 @@ components:
           f302A6d7AdJeQ4Xd1umgBQ
           76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQDwLJ1VwSfqJkbKMKYciwK4EUbHcXbp6E1KE1nURr_9pQIgKFSAt5foTUlkCkXaZzcj4ueDyqEjfuJUZpt9ZU0U7Eg
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIQDwLJ1VwSfqJkbKMKYciwK4EUbHcXbp6E1KE1nURr_9pQIgKFSAt5foTUlkCkXaZzcj4ueDyqEjfuJUZpt9ZU0U7Eg
+        signature: MEYCIQCYJFE2sVduT17NWMeedD1M08R-M0FzQy7pkKSQJQFQ5wIhAPOKFymGLUhPdmQMp2u4B07yIK7cevys-qLmmecmsllZ
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEYCIQCYJFE2sVduT17NWMeedD1M08R-M0FzQy7pkKSQJQFQ5wIhAPOKFymGLUhPdmQMp2u4B07yIK7cevys-qLmmecmsllZ
         signatureValid: true
     sigBadChangedBody:
       summary: 'Tampered body, must not verify'
@@ -2093,8 +2097,8 @@ components:
           agYlKuRtFDQDhynLE0sM7g
           316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEQCIEgRocAkzUnVDfzGgnjmBcAzSU6_igpJbxs3S7rn1dj-AiBRDpbcL9wGTZEtrFSCNetV0c2QsN1ZHyeQmraBwZdg4g
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEQCIEgRocAkzUnVDfzGgnjmBcAzSU6_igpJbxs3S7rn1dj-AiBRDpbcL9wGTZEtrFSCNetV0c2QsN1ZHyeQmraBwZdg4g
+        signature: MEUCIFQJ0j-i32aVq-XM1S0t9AnOO1KF-2jINv8scgUkvK4WAiEAqlsf-zgy4GMpaGqLLvdTA3MqQ9syVhVhyl0raJW3Qkk
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCIFQJ0j-i32aVq-XM1S0t9AnOO1KF-2jINv8scgUkvK4WAiEAqlsf-zgy4GMpaGqLLvdTA3MqQ9syVhVhyl0raJW3Qkk
         signatureValid: false
         note: Signed over the original body hash; the header carries the changed body hash, so the signature does not verify.
     envAgentMessage:
