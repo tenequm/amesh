@@ -73,6 +73,12 @@ type snapshot struct {
 	Members map[string]Member `json:"members"`
 }
 
+// Older daemons recompute every key in members from a process or Codex identity.
+type diskSnapshot struct {
+	snapshot
+	T3Members map[string]Member `json:"t3Members,omitempty"`
+}
+
 type Store struct {
 	dir  string
 	mu   sync.Mutex
@@ -148,10 +154,11 @@ func (s *Store) Close() error {
 }
 
 func readSnapshot(raw []byte) (snapshot, error) {
-	var data snapshot
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return data, err
+	var disk diskSnapshot
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return snapshot{}, err
 	}
+	data := disk.snapshot
 	if data.Version == 0 {
 		// Legacy claims contain no session key. Keep replay protection until they expire.
 		var legacy map[string]int64
@@ -170,6 +177,12 @@ func readSnapshot(raw []byte) (snapshot, error) {
 		if id == "" || len(id) > maxID || entry.Expires <= 0 || (entry.Phase != Writing && entry.Phase != Written && entry.Phase != Reported) {
 			return data, errors.New("invalid delivered-id entry")
 		}
+	}
+	for key, member := range disk.T3Members {
+		if _, exists := data.Members[key]; exists || member.T3.ID == "" {
+			return data, errors.New("invalid persisted T3 member")
+		}
+		data.Members[key] = member
 	}
 	for key, member := range data.Members {
 		if key != member.Key || !member.valid() {
@@ -413,7 +426,19 @@ func (s *Store) persist(next snapshot) error {
 	if err != nil {
 		return err
 	}
-	err = json.NewEncoder(f).Encode(next)
+	disk := diskSnapshot{snapshot: next}
+	for key, member := range next.Members {
+		if member.T3.ID == "" {
+			continue
+		}
+		if disk.T3Members == nil {
+			disk.T3Members = make(map[string]Member)
+			disk.Members = maps.Clone(next.Members)
+		}
+		disk.T3Members[key] = member
+		delete(disk.Members, key)
+	}
+	err = json.NewEncoder(f).Encode(disk)
 	if err == nil {
 		err = f.Sync()
 	}
