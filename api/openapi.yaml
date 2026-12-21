@@ -513,7 +513,10 @@ paths:
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
           on that prompt's row; no row by the session's end means no report) before it posts
-          `POST /peer/sessions/{key}/human`.
+          `POST /peer/sessions/{key}/human`. A `t3-code` process that is not a member yet is
+          `202` too: T3 Code starts `claude` for an idle thread with the typed prompt before its
+          mesh pipe connects, so the daemon also waits for that pipe and posts for the thread it
+          binds (no pipe by the time confirmation gives up means no report).
         - `PreToolUse` on `mcp__amesh__.*` (D33, D34): with `agent_id` (a
           subagent) the answer is `200` with the deny; without it `204`.
         - `PreToolUse` on native `SendMessage` (trial in M1): with `agent_id` and a
@@ -1197,7 +1200,8 @@ components:
         queueTtlMs, D19); ended (the target ended with it queued); interrupted (the daemon
         restarted between recording the id and finishing the inbox write, so it may or may not
         have arrived; A1); route_failed (the hub could not write it into the agent's hub
-        session; A1). Open set.
+        session, A1; for an idle hosted T3 thread, nothing was sent because t3 thread send
+        failed or the thread is waiting on its user's answer, which a send would supply). Open set.
       type: string
       x-amesh-open: true
       enum: [rate-limited, queue-full, duplicate, hop-loop, hop-runaway, oversized, session_gone, unknown_session, queue_expired, ended, interrupted, route_failed]
