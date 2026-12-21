@@ -25,6 +25,7 @@ import (
 	"github.com/tenequm/amesh/internal/hub/hubtest"
 	"github.com/tenequm/amesh/internal/mcpserver"
 	"github.com/tenequm/amesh/internal/registry"
+	"github.com/tenequm/amesh/internal/relay"
 	"github.com/tenequm/amesh/internal/relay/relaytest"
 )
 
@@ -232,14 +233,28 @@ func TestT3KeyNamespace(t *testing.T) {
 	}
 }
 
+const (
+	t3ShowArgs = "thread\nshow\nthread-one\n--messages\n0\n--json\n"
+	t3SendArgs = "thread\nsend\nthread-one\n-\n"
+)
+
 func fakeT3(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("T3_RECORD", dir)
 	t.Setenv("T3_TEST_EXIT", "0")
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":0},"messages":[]}`)
 	cmd := filepath.Join(dir, "t3")
 	if err := os.WriteFile(cmd, []byte(`#!/bin/sh
 printf '%s\n' "$@" >> "$T3_RECORD/argv"
+if [ "$2" = show ]; then
+    case "$T3_TEST_SHOW" in
+        fail) printf 'thread unavailable\nsecond line\n' >&2; exit 2 ;;
+        signal) kill -TERM $$ ;;
+    esac
+    printf '%s\n' "$T3_TEST_SHOW"
+    exit 0
+fi
 cat > "$T3_RECORD/stdin"
 [ "$T3_TEST_EXIT" = 0 ] || echo "thread not found" >&2
 exit "${T3_TEST_EXIT:-0}"
@@ -247,6 +262,36 @@ exit "${T3_TEST_EXIT:-0}"
 		t.Fatal(err)
 	}
 	return cmd
+}
+
+func TestT3ShowFailure(t *testing.T) {
+	for _, tt := range []struct{ name, output, want string }{
+		{"exit", "fail", "exit status 2: thread unavailable"},
+		{"signal", "signal", "signal:"},
+		{"invalidJSON", `{"thread":{}} trailing`, "invalid character"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b, _ := fixture(t, map[string]http.HandlerFunc{})
+			b.cfg.T3Bin = fakeT3(t)
+			t.Setenv("T3_TEST_SHOW", tt.output)
+			s := t3Session()
+			s.SocketPath = ""
+			d := relay.Delivery{ID: uuid.NewString()}
+			d.Message.From = "uds:/tmp/sender.sock"
+			d.Message.Body = "example"
+			queued, err := b.deliverThread(t.Context(), s, d)
+			if queued || err == nil || errors.Is(err, codex.ErrUnconfirmed) || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "second line") {
+				t.Fatalf("show failure: queued=%v err=%v", queued, err)
+			}
+			if known, e := b.store.Contains("", d.ID); e != nil || known {
+				t.Fatal("show failure retained the write claim", e)
+			}
+			argv, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
+			if err != nil || string(argv) != t3ShowArgs {
+				t.Fatalf("argv %q: %v", argv, err)
+			}
+		})
+	}
 }
 
 func TestT3LocalWake(t *testing.T) {
@@ -301,17 +346,23 @@ func TestT3LocalWake(t *testing.T) {
 	if err = b.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"status":"idle"},"messages":[]}`)
 	if got := send(); !got.Accepted || !strings.Contains(value(got.Note), "Queued") {
 		t.Fatalf("idle send: %v", value(got.Reason))
 	}
 	argv, err := os.ReadFile(filepath.Join(filepath.Dir(bin), "argv"))
-	if err != nil || string(argv) != "thread\nsend\nthread-one\n-\n" {
+	if err != nil || string(argv) != t3ShowArgs+t3SendArgs {
 		t.Fatalf("argv %q: %v", argv, err)
 	}
 	content, err := os.ReadFile(filepath.Join(filepath.Dir(bin), "stdin"))
 	if err != nil || string(content) != frame.Message.Content {
 		t.Fatal("queued and native envelopes differ", err)
 	}
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":1}}`)
+	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "waiting") {
+		t.Fatalf("pending request: %v", got)
+	}
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":0}}`)
 	t.Setenv("T3_TEST_EXIT", "3")
 	if got := send(); got.Accepted || !strings.Contains(value(got.Reason), "exit status 3: thread not found") {
 		t.Fatalf("failed send: %v", value(got.Reason))
@@ -386,6 +437,14 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 	if _, err = b.bind(conn, msg.Endpoint, []string{msg.Session}, true); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":2}}`)
+	if err = b.receive(t.Context(), conn, msg); err == nil || errors.Is(err, codex.ErrUnconfirmed) || attempts.Load() != 0 {
+		t.Fatal("pending request acknowledged or reported", err, attempts.Load())
+	}
+	if known, e := b.store.Contains(conn.Log, msg.ID); e != nil || known {
+		t.Fatal("pending request retained the write claim", e)
+	}
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":0}}`)
 	if err = b.receive(t.Context(), conn, msg); err == nil {
 		t.Fatal("missing report acknowledgement ignored")
 	}
@@ -401,8 +460,8 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 		}
 	}
 	argv, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
-	if err != nil || string(argv) != "thread\nsend\nthread-one\n-\n" {
-		t.Fatal("replay queued another turn", err)
+	if err != nil || string(argv) != t3ShowArgs+t3ShowArgs+t3SendArgs {
+		t.Fatalf("argv %q: %v", argv, err)
 	}
 	content, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "stdin"))
 	if err != nil || !strings.Contains(string(content), `reply_to="`+msg.Endpoint.ID+`"`) {
@@ -424,7 +483,10 @@ func TestQueueT3Outcomes(t *testing.T) {
 	run := func(name, script string) error {
 		t.Helper()
 		b.cfg.T3Bin = filepath.Join(dir, name)
-		if err := os.WriteFile(b.cfg.T3Bin, []byte("#!/bin/sh\ncat > /dev/null\n"+script+"\n"), 0o700); err != nil {
+		if err := os.WriteFile(b.cfg.T3Bin, []byte(`#!/bin/sh
+if [ "$2" = show ]; then echo '{"thread":{}}'; exit 0; fi
+cat > /dev/null
+`+script+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		return b.queueT3(t.Context(), "thread-one", "example")
