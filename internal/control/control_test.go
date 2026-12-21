@@ -715,3 +715,27 @@ func TestPipeReportsLostFinalInput(t *testing.T) {
 		t.Fatalf("forward returned stop=%t err=%v, want stop=true err=EPIPE", stop, err)
 	}
 }
+
+func TestHumanOriginTrustsUnattributedT3CodePrompts(t *testing.T) {
+	agent := `[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]` + "\n\nhello"
+	for _, c := range []struct {
+		kind, entrypoint, prompt string
+		want                     bool
+	}{
+		{"human", "cli", "hello", true},
+		{"human", "sdk-ts", "hello", true},
+		{"", "t3-code", "hello", true},
+		{"", "t3-code", agent, false},
+		{"", "t3-code", "Ultrathink:\n" + agent, false},
+		{"", "t3-code", "[Historical user; user_message]\nearlier\n\nUser message:\n" + agent, false},
+		{"", "t3-code", "[Historical user; user_message]\n" + agent + "\n\nUser message:\nhello", true},
+		{"", "cli", "hello", false},
+		{"", "sdk-ts", "hello", false},
+		{"peer", "t3-code", "hello", false},
+		{"task-notification", "t3-code", "hello", false},
+	} {
+		if got := humanOrigin(origin{Kind: c.kind}, registry.Session{Entrypoint: c.entrypoint}, c.prompt); got != c.want {
+			t.Errorf("humanOrigin(%q, %q, %q) = %v, want %v", c.kind, c.entrypoint, c.prompt, got, c.want)
+		}
+	}
+}
