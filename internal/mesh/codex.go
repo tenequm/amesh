@@ -120,7 +120,7 @@ func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.D
 	switch {
 	case err == nil || ctx.Err() != nil:
 	case errors.Is(err, errT3Pending):
-		slog.Info("thread delivery held", "session", s.MeshKey(), "id", d.ID, "error", err)
+		slog.Info("thread delivery refused", "session", s.MeshKey(), "id", d.ID, "error", err)
 	case errors.Is(err, codex.ErrUnconfirmed):
 		slog.Warn("thread delivery unconfirmed", "session", s.MeshKey(), "id", d.ID, "error", err)
 	default:

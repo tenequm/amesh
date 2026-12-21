@@ -437,14 +437,6 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 	if _, err = b.bind(conn, msg.Endpoint, []string{msg.Session}, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":2}}`)
-	if err = b.receive(t.Context(), conn, msg); err == nil || errors.Is(err, codex.ErrUnconfirmed) || attempts.Load() != 0 {
-		t.Fatal("pending request acknowledged or reported", err, attempts.Load())
-	}
-	if known, e := b.store.Contains(conn.Log, msg.ID); e != nil || known {
-		t.Fatal("pending request retained the write claim", e)
-	}
-	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":0}}`)
 	if err = b.receive(t.Context(), conn, msg); err == nil {
 		t.Fatal("missing report acknowledgement ignored")
 	}
@@ -460,7 +452,7 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 		}
 	}
 	argv, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
-	if err != nil || string(argv) != t3ShowArgs+t3ShowArgs+t3SendArgs {
+	if err != nil || string(argv) != t3ShowArgs+t3SendArgs {
 		t.Fatalf("argv %q: %v", argv, err)
 	}
 	content, err := os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "stdin"))
@@ -474,6 +466,22 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 	}
 	if got := <-reports; got.State != "dropped" || value(got.Reason) != contract.DropReasonRouteFailed {
 		t.Fatal(got)
+	}
+	msg.ID = uuid.NewString()
+	t.Setenv("T3_TEST_EXIT", "0")
+	t.Setenv("T3_TEST_SHOW", `{"thread":{"pendingRequestCount":2}}`)
+	if err = b.receive(t.Context(), conn, msg); err != nil {
+		t.Fatal("a pending request stalled the event stream:", err)
+	}
+	if got := <-reports; got.ID != msg.ID || got.State != "dropped" || value(got.Reason) != contract.DropReasonRouteFailed {
+		t.Fatal("pending request was not dropped", got)
+	}
+	if known, e := b.store.Contains(conn.Log, msg.ID); e != nil || known {
+		t.Fatal("pending request retained the write claim", e)
+	}
+	argv, err = os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
+	if err != nil || string(argv) != t3ShowArgs+t3SendArgs+t3ShowArgs+t3SendArgs+t3ShowArgs {
+		t.Fatalf("pending request reached thread send: argv %q: %v", argv, err)
 	}
 }
 

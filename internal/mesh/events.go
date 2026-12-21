@@ -233,10 +233,6 @@ func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg 
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, errT3Pending) {
-			// Leave the event unacknowledged for replay after the user responds.
-			return err
-		}
 		if err != nil && !errors.Is(err, codex.ErrUnconfirmed) {
 			b.mu.Lock()
 			delete(b.links, msg.ID)
