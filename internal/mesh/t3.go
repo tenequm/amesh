@@ -25,7 +25,8 @@ func (b *Backend) checkT3(ctx context.Context, id string) error {
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
-	if err != nil {
+	// As for send, ErrWaitDelay follows a zero exit status, and the output is checked below.
+	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}

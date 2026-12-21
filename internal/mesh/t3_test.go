@@ -500,24 +500,27 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 func TestQueueT3Outcomes(t *testing.T) {
 	var b Backend
 	dir := t.TempDir()
-	run := func(name, script string) error {
+	run := func(name, show, script string) error {
 		t.Helper()
 		b.cfg.T3Bin = filepath.Join(dir, name)
 		if err := os.WriteFile(b.cfg.T3Bin, []byte(`#!/bin/sh
-if [ "$2" = show ]; then echo '{"thread":{}}'; exit 0; fi
+if [ "$2" = show ]; then `+show+`echo '{"thread":{}}'; exit 0; fi
 cat > /dev/null
 `+script+"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		return b.queueT3(t.Context(), "thread-one", "example")
 	}
-	if err := run("stderr-held", "sleep 3 >&2 &"); err != nil {
+	if err := run("stderr-held", "", "sleep 3 >&2 &"); err != nil {
 		t.Fatal("a successful send with stderr held open failed:", err)
 	}
-	if err := run("signaled", "kill -TERM $$"); !errors.Is(err, codex.ErrUnconfirmed) {
+	if err := run("show-stderr-held", "sleep 3 >&2 & ", ""); err != nil {
+		t.Fatal("a successful show with stderr held open failed:", err)
+	}
+	if err := run("signaled", "", "kill -TERM $$"); !errors.Is(err, codex.ErrUnconfirmed) {
 		t.Fatal("a signaled CLI was treated as a definite failure:", err)
 	}
-	if err := run("chatty", "head -c 4096 /dev/zero | tr '\\0' x >&2; exit 1"); err == nil || len(err.Error()) > 1100 {
+	if err := run("chatty", "", "head -c 4096 /dev/zero | tr '\\0' x >&2; exit 1"); err == nil || len(err.Error()) > 1100 {
 		t.Fatal("unbounded stderr in the refusal:", err)
 	}
 	if err := b.queueT3(t.Context(), "-flag", "example"); err == nil {
