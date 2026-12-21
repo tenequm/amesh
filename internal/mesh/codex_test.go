@@ -71,6 +71,14 @@ func TestCodexLocalHopsAndReplyAttribution(t *testing.T) {
 		t.Fatal(res, e)
 	}
 	first := record.id
+	var saved struct {
+		IDs map[string]struct {
+			Kind string `json:"kind"`
+		} `json:"ids"`
+	}
+	if raw, readErr := os.ReadFile(filepath.Join(b.cfg.StateDir, "delivered.json")); readErr != nil || json.Unmarshal(raw, &saved) != nil || saved.IDs[first].Kind != "message" {
+		t.Fatal("a Codex delivery changed its entry kind", saved.IDs[first], readErr)
+	}
 	res, e = b.SendMessage(t.Context(), thread, mcpserver.SendArgs{To: dir.You.Name, Message: "pong", ReplyTo: &first})
 	if e != nil || !res.Accepted {
 		t.Fatal(res, e)
