@@ -141,6 +141,7 @@ func TestT3PromptBeforePipe(t *testing.T) {
 	// Stock T3 Code writes its user's prompts with no origin, and marks other senders' prompts with a note.
 	t.Run("unattributed", func(t *testing.T) { testT3PromptBeforePipe(t, false, "", "hello", true) })
 	t.Run("senderNoted", func(t *testing.T) { testT3PromptBeforePipe(t, false, "", noted, false) })
+	t.Run("nestedUnattributed", func(t *testing.T) { testT3PromptBeforePipe(t, true, "", "hello", false) })
 }
 
 func testT3PromptBeforePipe(t *testing.T, nested bool, origin, prompt string, want bool) {

@@ -111,6 +111,12 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 			if matched != nil && !humanOrigin(*matched, current, *h.Prompt) {
 				return
 			}
+			if matched != nil && matched.Kind == "" {
+				// A Claude session started inside a T3 thread inherits its entrypoint, but an agent drives it.
+				if nested, e := d.registry.Nested(ctx, current.PID); e != nil || nested {
+					return
+				}
+			}
 			confirmed = matched != nil
 		}
 		if confirmed && member && ctx.Err() == nil {
