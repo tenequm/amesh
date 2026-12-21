@@ -208,7 +208,8 @@ paths:
         entry changes (`/rename` changes `name`, `/clear` changes `sessionId`; the key stays).
         A T3 Code mesh member keeps its registration across Claude process restarts. On exit
         it stays idle for 24 hours from the first observed absence. The daemon ends it at
-        expiry. Reattachment with unchanged registration fields needs no additional PUT.
+        expiry. Reattachment sends no additional PUT unless sessionId, name, nameSource or
+        project changed; the hub keeps startedAt and claudeCode from the last PUT.
         Registering an ended key revives it and reopens its endpoints.
       requestBody:
         required: true
@@ -515,8 +516,9 @@ paths:
           on that prompt's row; no row by the session's end means no report) before it posts
           `POST /peer/sessions/{key}/human`. A `t3-code` process that is not a member yet is
           `202` too: T3 Code starts `claude` for an idle thread with the typed prompt before its
-          mesh pipe connects, so the daemon also waits for that pipe and posts for the thread it
-          binds (no pipe by the time confirmation gives up means no report).
+          mesh pipe connects, so the daemon also waits for that pipe and posts for the session it
+          binds: the T3 thread, or the process itself when it keeps its own key (no pipe by the
+          time confirmation gives up means no report).
         - `PreToolUse` on `mcp__amesh__.*` (D33, D34): with `agent_id` (a
           subagent) the answer is `200` with the deny; without it `204`.
         - `PreToolUse` on native `SendMessage` (trial in M1): with `agent_id` and a
@@ -776,7 +778,7 @@ components:
       type: string
       pattern: '^pm_[A-Za-z0-9_-]{22}$'
     SessionKey:
-      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). For a T3 Code mesh pipe reporting its thread ID, hash the ASCII bytes t3, one zero byte, and the thread ID with SHA-256 instead. Codex hashes its canonical thread UUID text with SHA-256. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places thread-derived keys outside the kernel PID range.'
+      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). For a T3 Code session whose reported thread ID the daemon binds (see the t3Thread parameter), hash the ASCII bytes t3, one zero byte, and the thread ID with SHA-256 instead. Codex hashes its canonical thread UUID text with SHA-256. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places thread-derived keys outside the kernel PID range.'
       type: string
       pattern: '^[1-9][0-9]{0,9}-[0-9a-f]{8}$'
     EndpointId:
@@ -1200,8 +1202,9 @@ components:
         queueTtlMs, D19); ended (the target ended with it queued); interrupted (the daemon
         restarted between recording the id and finishing the inbox write, so it may or may not
         have arrived; A1); route_failed (the hub could not write it into the agent's hub
-        session, A1; for an idle hosted T3 thread, nothing was sent because t3 thread send
-        failed or the thread is waiting on its user's answer, which a send would supply). Open set.
+        session, A1; for an idle hosted T3 thread, nothing was sent because the t3 CLI
+        failed (thread show or thread send) or the thread is waiting on its user's answer, which a
+        send would supply). Open set.
       type: string
       x-amesh-open: true
       enum: [rate-limited, queue-full, duplicate, hop-loop, hop-runaway, oversized, session_gone, unknown_session, queue_expired, ended, interrupted, route_failed]
