@@ -144,9 +144,12 @@ func Serve(ctx context.Context, cfg config.Config, sessions *registry.Registry, 
 	return err
 }
 
-type localError string
+type localError struct {
+	code    contract.LocalErrorError
+	message string
+}
 
-func (e localError) Error() string { return string(e) }
+func (e localError) Error() string { return e.message }
 
 func reject(w http.ResponseWriter, status int, code contract.LocalErrorError, message string) {
 	w.Header().Set("Content-Type", "application/json")

@@ -95,7 +95,9 @@ func TestPresenceWhileRegistryEntryIsBeingWritten(t *testing.T) {
 			t.Fatal(writeErr)
 		}
 	}
-	writeEntry()
+	if err = os.WriteFile(path, []byte(`{"pid":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var registrations []contract.SessionRegisterRequest
 	var beats []contract.HeartbeatRequest
 	b, _ := fixture(t, map[string]http.HandlerFunc{
@@ -131,7 +133,6 @@ func TestPresenceWhileRegistryEntryIsBeingWritten(t *testing.T) {
 		t.Fatal(registrations, beats)
 	}
 
-	entry["status"] = "busy"
 	writeEntry()
 	other, err := r.Resolve(t.Context(), pid)
 	if err != nil {
@@ -145,7 +146,7 @@ func TestPresenceWhileRegistryEntryIsBeingWritten(t *testing.T) {
 	if err = b.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(registrations) != 2 || registrations[1].SessionID != "other" || len(beats) != 2 || len(beats[1].Sessions) != 2 {
+	if len(registrations) != 2 || registrations[1].SessionID != "other" || registrations[1].Status != "busy" || len(beats) != 2 || len(beats[1].Sessions) != 2 {
 		t.Fatal(registrations, beats)
 	}
 
@@ -163,12 +164,15 @@ func TestPresenceWhileRegistryEntryIsBeingWritten(t *testing.T) {
 		t.Fatal("truncated registry file ended a member", beats)
 	}
 	entry["name"] = "renamed"
+	entry["status"] = "idle"
+	b.lastHeartbeat = time.Now().Add(-time.Second)
 	writeEntry()
 	if err = b.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(registrations) != 3 || registrations[2].Name != "renamed" {
-		t.Fatal(registrations)
+	if len(registrations) != 3 || registrations[2].Name != "renamed" || registrations[2].Status != "idle" || len(beats) != 4 ||
+		!slices.Contains(beats[3].Sessions, contract.HeartbeatRequestSessionsItem{Key: other.MeshKey(), Status: "idle"}) {
+		t.Fatal(registrations, beats)
 	}
 }
 
