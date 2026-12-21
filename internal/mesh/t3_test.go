@@ -31,7 +31,7 @@ import (
 
 func t3Session() registry.Session {
 	s := testSession()
-	s.Entrypoint = "t3-code"
+	s.Entrypoint = registry.T3Entrypoint
 	s.T3ThreadID = "thread-one"
 	s.SocketPath = "/tmp/amesh-example.sock"
 	s.Status = "busy"

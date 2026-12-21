@@ -581,7 +581,7 @@ func TestPromptBeforeMembership(t *testing.T) {
 					t.Fatal("reported before membership")
 				}
 				d.work.Wait()
-				if tc.name == "membership_timeout" && time.Since(start) != 30*time.Second {
+				if !tc.bind && tc.wantStatus == http.StatusAccepted && time.Since(start) != 30*time.Second {
 					t.Fatalf("confirmation ended after %s", time.Since(start))
 				}
 				if tc.bind {
