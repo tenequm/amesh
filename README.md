@@ -131,7 +131,7 @@ Directory lists use a colon separator. Paths accept an absolute path or a leadin
 
 ## Build and check
 
-Install [Go](https://go.dev/) 1.27.4, [just](https://github.com/casey/just), [golangci-lint](https://golangci-lint.run/) 2.15.0, [Lefthook](https://github.com/evilmartians/lefthook) and [Betterleaks](https://github.com/betterleaks/betterleaks) 1.10. From the repository root run:
+Install [Go](https://go.dev/) 1.27.4, [just](https://github.com/casey/just), [golangci-lint](https://golangci-lint.run/) 2.15.0, [Lefthook](https://github.com/evilmartians/lefthook) and [Betterleaks](https://github.com/betterleaks/betterleaks) 2.0.3. From the repository root run:
 
 ```sh
 just hooks

@@ -23,18 +23,21 @@ test:
 
 check: fmt-check lint test
 
-# Scan for secrets and private data: staged changes, or the commits `git log <log-opts>` selects
-leaks log-opts="":
+# Scan for secrets and private data: staged changes, or the commits `git rev-list <revs>` selects
+leaks revs="":
     #!/usr/bin/env bash
     set -euo pipefail
     configs=(.betterleaks.toml)
     private="${BETTERLEAKS_PRIVATE_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/betterleaks/private.toml}"
     if [[ -f "$private" ]]; then configs+=("$private"); fi
+    flags=(--no-banner --redact --validate=false --analyze=false)
     for config in "${configs[@]}"; do
         if [[ -z "$1" ]]; then
-            betterleaks git --pre-commit --staged --no-banner --redact --config "$config" .
+            git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ |
+                betterleaks stdin --git-diff "${flags[@]}" --config "$config"
         else
-            betterleaks git --log-opts "$1" --no-banner --redact --config "$config" .
+            # Word splitting is intended: revs is a range such as A..B or `REV --not --remotes`.
+            git rev-list $1 | betterleaks git --commit-list-file=- "${flags[@]}" --config "$config" .
         fi
     done
 
