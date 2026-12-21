@@ -49,7 +49,7 @@ func Bind(fs *flag.FlagSet) *Flags {
 		return nil
 	})
 	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery: a command name looked up in PATH, or an absolute or ~/ path")
-	bind(&f.t3Bin, "t3-bin", "AMESH_T3_BIN", "t3", "T3 Code CLI for idle thread delivery: a command name or an absolute or ~/ path")
+	bind(&f.t3Bin, "t3-bin", "AMESH_T3_BIN", "t3", "T3 Code CLI for idle thread delivery: a command name looked up in PATH, or an absolute or ~/ path")
 	bind(&f.exclude, "exclude", "AMESH_EXCLUDE", "", "colon-separated mesh exclusion roots (empty for none)")
 	bind(&f.machineName, "machine-name", "AMESH_MACHINE_NAME", "", "enrolled machine name")
 	bind(&f.hubURL, "hub-url", "AMESH_HUB_URL", "", "hub API base including /peer (empty: same-machine peers only)")
