@@ -37,7 +37,6 @@ leaks revs="":
                 betterleaks stdin --git-diff "${flags[@]}" --config "$config"
         else
             # Word splitting is intended: revs is a range such as A..B or `REV --not --remotes`.
-            # shellcheck disable=SC2086
             git rev-list $1 | betterleaks git --commit-list-file=- "${flags[@]}" --config "$config" .
         fi
     done
