@@ -134,11 +134,16 @@ func TestT3Membership(t *testing.T) {
 }
 
 func TestT3PromptBeforePipe(t *testing.T) {
-	t.Run("thread", func(t *testing.T) { testT3PromptBeforePipe(t, false) })
-	t.Run("nested", func(t *testing.T) { testT3PromptBeforePipe(t, true) })
+	const human = `,"origin":{"kind":"human"}`
+	const noted = "[T3 Code: the agent in T3 thread \"00000000-0000-4000-8000-000000000002\" sent this message, not the user.]\n\nhello"
+	t.Run("thread", func(t *testing.T) { testT3PromptBeforePipe(t, false, human, "hello", true) })
+	t.Run("nested", func(t *testing.T) { testT3PromptBeforePipe(t, true, human, "hello", true) })
+	// Stock T3 Code writes its user's prompts with no origin, and marks other senders' prompts with a note.
+	t.Run("unattributed", func(t *testing.T) { testT3PromptBeforePipe(t, false, "", "hello", true) })
+	t.Run("senderNoted", func(t *testing.T) { testT3PromptBeforePipe(t, false, "", noted, false) })
 }
 
-func testT3PromptBeforePipe(t *testing.T, nested bool) {
+func testT3PromptBeforePipe(t *testing.T, nested bool, origin, prompt string, want bool) {
 	t.Helper()
 	const thread = "00000000-0000-4000-8000-000000000001"
 	t.Setenv("T3CODE_THREAD_ID", thread)
@@ -197,14 +202,27 @@ func testT3PromptBeforePipe(t *testing.T, nested bool) {
 	if err = os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	input := fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q,"prompt":"hello","prompt_id":"candidate","transcript_path":%q}`, s.SessionID, transcript)
+	input := fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q,"prompt":%q,"prompt_id":"candidate","transcript_path":%q}`, s.SessionID, prompt, transcript)
 	control.Hook(ctx, b.cfg.SocketPath, strings.NewReader(input), io.Discard)
-	row := fmt.Sprintf(`{"type":"user","sessionId":%q,"promptId":"candidate","message":{"content":"hello"},"origin":{"kind":"human"}}`, s.SessionID)
+	row := fmt.Sprintf(`{"type":"user","sessionId":%q,"promptId":"candidate","message":{"content":%q}%s}`, s.SessionID, prompt, origin)
 	if err = os.WriteFile(transcript, []byte(row+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err = control.Pipe(ctx, b.cfg.SocketPath, nil, strings.NewReader(""), io.Discard); err != nil {
 		t.Fatal(err)
+	}
+	if !want {
+		select {
+		case key := <-reports:
+			t.Fatalf("reported %s for a prompt another thread sent", key)
+		case <-time.After(time.Second):
+		}
+		b.mu.RLock()
+		defer b.mu.RUnlock()
+		if b.localHops[reset] != 3 || b.localHops[keep] != 3 {
+			t.Fatal("a prompt another thread sent reset a hop count", b.localHops)
+		}
+		return
 	}
 	select {
 	case key := <-reports:
