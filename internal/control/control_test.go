@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,7 @@ func request(t *testing.T, query string) *http.Request {
 }
 
 func TestUpgradeArgumentsAndRefusals(t *testing.T) {
-	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2"} {
+	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2", "t3Thread=-flag", "t3Thread=a&t3Thread=b", "arg=--parent&arg=x&t3Thread=a"} {
 		if _, _, err := mode(request(t, q)); err == nil {
 			t.Fatal(q)
 		}
@@ -159,6 +160,109 @@ func TestPipeWaitsForRegistryEntry(t *testing.T) {
 	writeEntry(seat, os.Getppid(), false)
 	if err := <-first; err != nil {
 		t.Fatalf("original pipe: %v", err)
+	}
+}
+
+type admissionMesh struct {
+	meshService
+	admitted chan registry.Session
+}
+
+func (m admissionMesh) Connect(_ context.Context, s registry.Session) (io.Closer, error) {
+	m.admitted <- s
+	return io.NopCloser(strings.NewReader("")), nil
+}
+
+func TestPipeReportsT3Thread(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")
+	dir, key := liveEntry(t)
+	mesh := admissionMesh{admitted: make(chan registry.Session, 1)}
+	d := daemon{ctx: t.Context(), registry: registry.New([]string{dir}), mesh: mesh, pipes: make(map[*registration]struct{})}
+	server := http.Server{ConnContext: connContext, ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(d.upgrade)}
+	ln, err := listen(t.Context(), "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped; d.work.Wait() })
+	check := func(want string, reconnect bool) {
+		t.Helper()
+		c, e := dialPipe(t.Context(), "test.sock", nil, reconnect)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_ = c.Close()
+		if got := <-mesh.admitted; got.T3ThreadID != want || got.Key != key {
+			t.Fatalf("admission %v, want thread %q", got.Key, want)
+		}
+	}
+	check("", false)
+	path := filepath.Join(dir, "sessions", strconv.Itoa(key.PID)+".json")
+	entry, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry = bytes.Replace(entry, []byte(`"entrypoint":""`), []byte(`"entrypoint":"t3-code"`), 1)
+	if err = os.WriteFile(path, entry, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("mcp:00000000-0000-4000-8000-000000000001", false)
+	check("mcp:00000000-0000-4000-8000-000000000001", true)
+	ppid := os.Getppid()
+	start, err := registry.ProcessStart(ppid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, _ := json.Marshal(map[string]any{"pid": ppid, "procStart": start, "sessionId": "outer", "name": "outer", "cwd": dir, "messagingSocketPath": "/tmp/amesh-outer.sock", "peerProtocol": 1, "status": "idle", "entrypoint": "t3-code"})
+	if err = os.WriteFile(filepath.Join(dir, "sessions", strconv.Itoa(ppid)+".json"), outer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("", false)
+}
+
+func TestPipeT3ThreadFallsBackForOlderDaemon(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")
+	queries := make(chan url.Values, 3)
+	server := http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries <- r.URL.Query()
+		if r.URL.Query().Has("t3Thread") {
+			reject(w, 400, contract.LocalErrorErrorBadRequest, `unknown parameter "t3Thread"`)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\n")
+		_ = rw.Flush()
+	})}
+	ln, err := listen(t.Context(), "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped })
+	dial := func() {
+		t.Helper()
+		c, e := dialPipe(t.Context(), "test.sock", nil, false)
+		if e != nil {
+			t.Fatal(e)
+		}
+		_ = c.Close()
+	}
+	dial()
+	if first, second := <-queries, <-queries; !first.Has("t3Thread") || second.Has("t3Thread") {
+		t.Fatal("no fallback without the thread id", first, second)
+	}
+	t.Setenv("T3CODE_THREAD_ID", "-flag")
+	dial()
+	if q := <-queries; q.Has("t3Thread") || len(queries) != 0 {
+		t.Fatal("an invalid thread id was offered", q)
 	}
 }
 
@@ -390,8 +494,9 @@ func TestPipeStopsOnOutputError(t *testing.T) {
 
 type humanBackend struct {
 	mcpserver.MeshBackend
-	human  chan registry.Session
-	member registry.Key
+	human       chan registry.Session
+	member      registry.Key
+	memberSince time.Time
 }
 
 func (b humanBackend) Status(s *contract.DaemonStatus) error {
@@ -399,7 +504,11 @@ func (b humanBackend) Status(s *contract.DaemonStatus) error {
 	return nil
 }
 
-func (b humanBackend) IsMember(key registry.Key) bool { return b.member == key }
+func (b humanBackend) IsMember(key registry.Key) bool {
+	return b.member == key && !time.Now().Before(b.memberSince)
+}
+
+func (humanBackend) SessionKey(s registry.Session) string { return s.MeshKey() }
 
 func (humanBackend) OwnsRelay(addr string) bool { return addr == "uds:/tmp/amesh-identity-relay.sock" }
 
@@ -509,7 +618,77 @@ func TestHookGuardAndHumanTurns(t *testing.T) {
 	call("{}", 400)
 }
 
+func TestPromptBeforeMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name, entrypoint string
+		bindFirst, bind  bool
+		wantStatus       int
+	}{
+		{"row_first", registry.T3Entrypoint, false, true, 202},
+		{"membership_first", registry.T3Entrypoint, true, true, 202},
+		{"membership_timeout", registry.T3Entrypoint, false, false, 202},
+		{"ordinary_nonmember", "cli", false, false, 204},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, key := liveEntryWithEntrypoint(t, tc.entrypoint)
+			sessions := registry.New([]string{dir})
+			s, err := sessions.Resolve(t.Context(), key.PID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			transcript := filepath.Join(dir, "projects", "example", "id.jsonl")
+			if err = os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				backend := humanBackend{human: make(chan registry.Session, 2)}
+				if tc.bind {
+					backend.member = key
+					backend.memberSince = start.Add(2 * time.Second)
+				}
+				d := daemon{ctx: t.Context(), registry: sessions, mesh: &backend}
+				input := fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":"id","prompt_id":"candidate","prompt":"hello","transcript_path":%q}`, transcript)
+				w := httptest.NewRecorder()
+				d.applyHook(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/amesh/hooks", strings.NewReader(input)), s)
+				if w.Code != tc.wantStatus {
+					t.Fatalf("hook status %d, want %d", w.Code, tc.wantStatus)
+				}
+				synctest.Wait()
+				if tc.bindFirst {
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+				}
+				if err := os.WriteFile(transcript, []byte(`{"type":"user","sessionId":"id","promptId":"candidate","message":{"content":"hello"},"origin":{"kind":"human"}}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if !tc.bindFirst && len(backend.human) != 0 {
+					t.Fatal("reported before membership")
+				}
+				d.work.Wait()
+				if !tc.bind && tc.wantStatus == http.StatusAccepted && time.Since(start) != 30*time.Second {
+					t.Fatalf("confirmation ended after %s", time.Since(start))
+				}
+				if tc.bind {
+					if len(backend.human) != 1 || (<-backend.human).Key != key {
+						t.Fatal("expected one report for the admitted process")
+					}
+				} else if len(backend.human) != 0 {
+					t.Fatal("reported without membership")
+				}
+			})
+		})
+	}
+}
+
 func liveEntry(t *testing.T) (string, registry.Key) {
+	t.Helper()
+	return liveEntryWithEntrypoint(t, "")
+}
+
+func liveEntryWithEntrypoint(t *testing.T, entrypoint string) (string, registry.Key) {
 	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
@@ -534,7 +713,7 @@ func liveEntry(t *testing.T) (string, registry.Key) {
 	if err := os.Mkdir(filepath.Join(dir, "sessions"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	entry := map[string]any{"pid": pid, "procStart": start, "sessionId": "id", "name": "amesh-identity", "cwd": dir, "messagingSocketPath": "/tmp/amesh-identity.sock", "peerProtocol": 1, "status": "idle"}
+	entry := map[string]any{"pid": pid, "procStart": start, "sessionId": "id", "entrypoint": entrypoint, "name": "amesh-identity", "cwd": dir, "messagingSocketPath": "/tmp/amesh-identity.sock", "peerProtocol": 1, "status": "idle"}
 	b, _ := json.Marshal(entry)
 	if err := os.WriteFile(filepath.Join(dir, "sessions", strconv.Itoa(pid)+".json"), b, 0o600); err != nil {
 		t.Fatal(err)
@@ -658,7 +837,7 @@ func TestCandidateWaitsForRowOrSessionEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		d := daemon{ctx: t.Context(), registry: r, mesh: backend}
 		received := time.Now()
-		d.scheduleTurn(s, h, received)
+		d.scheduleTurn(s, h, received, false)
 		synctest.Wait()
 		if len(backend.human) != 0 {
 			t.Fatal("early report")
@@ -676,7 +855,7 @@ func TestCandidateWaitsForRowOrSessionEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		d.scheduleTurn(s, h, received)
+		d.scheduleTurn(s, h, received, false)
 		d.work.Wait()
 		if time.Since(start) != 30*time.Second {
 			t.Fatal("old row used or wrong check deadline", time.Since(start))
@@ -685,11 +864,11 @@ func TestCandidateWaitsForRowOrSessionEnd(t *testing.T) {
 			t.Fatal("used the origin of a later row")
 		}
 		h.PromptID = "p"
-		d.scheduleTurn(s, h, received)
+		d.scheduleTurn(s, h, received, false)
 		synctest.Wait()
 		newer := h
 		newer.PromptID = "newer"
-		d.scheduleTurn(s, newer, received)
+		d.scheduleTurn(s, newer, received, false)
 		file, e := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0)
 		if e != nil {
 			t.Fatal(e)
@@ -706,7 +885,7 @@ func TestCandidateWaitsForRowOrSessionEnd(t *testing.T) {
 			t.Fatal("superseded transcript check reported a turn")
 		}
 		h.PromptID = "absent"
-		d.scheduleTurn(s, h, received)
+		d.scheduleTurn(s, h, received, false)
 		synctest.Wait()
 		if err := os.Remove(filepath.Join(dir, "sessions", strconv.Itoa(key.PID)+".json")); err != nil {
 			t.Fatal(err)

@@ -29,6 +29,7 @@ import (
 type meshService interface {
 	mcpserver.MeshBackend
 	Status(*contract.DaemonStatus) error
+	SessionKey(registry.Session) string
 }
 type laneService interface {
 	mcpserver.LaneBackend
@@ -170,12 +171,15 @@ func mode(r *http.Request) (string, bool, error) {
 		return "", false, err
 	}
 	for k := range q {
-		if k != "arg" && k != "reconnect" {
+		if k != "arg" && k != "reconnect" && k != "t3Thread" {
 			return "", false, fmt.Errorf("unknown parameter %q", k)
 		}
 	}
 	if v, ok := q["reconnect"]; ok && (len(v) != 1 || v[0] != "1") {
 		return "", false, errors.New("invalid reconnect parameter")
+	}
+	if ids, ok := q["t3Thread"]; ok && (len(ids) != 1 || !registry.ValidT3ThreadID(ids[0]) || q.Has("arg")) {
+		return "", false, errors.New("invalid T3 thread id")
 	}
 	args := q["arg"]
 	if len(args) == 0 {
@@ -263,6 +267,14 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			log = log.With("root", root)
 			reject(w, 403, contract.LocalErrorErrorExcluded, "amesh is turned off for this directory.")
 			return
+		}
+	}
+	if id := r.URL.Query().Get("t3Thread"); id != "" && parent == "" && codex == nil && s.Entrypoint == registry.T3Entrypoint {
+		// A Claude session started inside a T3 thread inherits its entrypoint and thread id, so only a top-level process may claim the thread.
+		if nested, e := d.registry.Nested(r.Context(), s.PID); e == nil && !nested {
+			s.T3ThreadID = id
+		} else {
+			log.Info("T3 thread id ignored", "nested", nested, "error", e)
 		}
 	}
 	var handle io.Closer

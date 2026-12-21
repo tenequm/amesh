@@ -237,18 +237,29 @@ func (d Delivery) ThreadText() (string, error) {
 	return content + "\n" + d.replyTrailer(), nil
 }
 
-func (d Delivery) inboxLine(content string) ([]byte, error) {
+// NativeText returns the user content carried by the native inbox frame.
+func (d Delivery) NativeText() (string, error) {
+	content, err := envelope.Render(d.Message)
+	if err != nil {
+		return "", err
+	}
+	_, text, err := d.inboxLine(content)
+	return text, err
+}
+
+func (d Delivery) inboxLine(content string) ([]byte, string, error) {
 	f := frame{Type: "user", Message: &wireMessage{Role: "user", Content: content}, Priority: "next", From: d.Message.From, Version: 1, ID: d.ID}
 	if !d.Notice {
 		end := strings.LastIndexByte(content, '\n') // The renderer puts the closing tag on its own line.
 		f.Message.Content = content[:end] + "\n\n" + d.replyTrailer() + content[end:]
 		line, err := f.line()
 		if !errors.Is(err, ErrOversized) {
-			return line, err
+			return line, f.Message.Content, err
 		}
 		f.Message.Content = content
 	}
-	return f.line()
+	line, err := f.line()
+	return line, f.Message.Content, err
 }
 
 var errReplay = errors.New("native frame already claimed")
@@ -258,7 +269,7 @@ func (m *Manager) post(ctx context.Context, d Delivery, retry bool, before func(
 	if err != nil {
 		return time.Time{}, err
 	}
-	line, err := d.inboxLine(content)
+	line, _, err := d.inboxLine(content)
 	if err != nil {
 		return time.Time{}, err
 	}

@@ -1,10 +1,13 @@
 package state
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -238,5 +241,83 @@ func TestUntaggedHubEntriesOnlySuppressReplay(t *testing.T) {
 	open, err := s.OpenEntries("current")
 	if len(open) != 0 || err != nil || len(s.PendingRewrites()) != 0 {
 		t.Fatal("untagged hub entries selected for recovery", err)
+	}
+}
+
+func TestT3SnapshotDowngrade(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, recordFile)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Start with a released snapshot containing both kinds of legacy member.
+	check(os.WriteFile(path, []byte(`{"version":1,"log":"log","ids":{},"members":{
+		"7-cced28c6":{"key":"7-cced28c6","pid":7,"procStart":"start"},
+		"4511298924-a649396e":{"key":"4511298924-a649396e","pid":8,"procStart":"start","threadId":"codex-thread"}
+	}}`), 0o600))
+	store := New(dir)
+	check(store.Lock())
+	defer store.Close()
+	idle := Member{
+		Key: "4294967296-00000001", PID: 9, ProcStart: "start",
+		T3: T3Member{ID: "test-thread", CWD: "/work/project", IdleSince: time.Now().UTC()},
+	}
+	check(store.PutMember(idle))
+	claimed, err := store.BeginWrite("log", "delivery", idle.Key, time.Now().Add(time.Hour), ThreadMessage)
+	check(err)
+	if !claimed {
+		t.Fatal("thread delivery already claimed")
+	}
+	check(store.MarkWritten("log", "delivery"))
+	check(store.Close())
+
+	// Decode only the fields used by the released v1 reader and its mesh restore with no live processes.
+	raw, err := os.ReadFile(path)
+	check(err)
+	var old struct {
+		Version int              `json:"version"`
+		IDs     map[string]Entry `json:"ids"`
+		Members map[string]struct {
+			Key       string `json:"key"`
+			PID       int    `json:"pid"`
+			ProcStart string `json:"procStart"`
+			ThreadID  string `json:"threadId"`
+		} `json:"members"`
+	}
+	check(json.Unmarshal(raw, &old))
+	if old.Version != 1 || old.Members == nil || old.IDs == nil || len(old.IDs) > 32768 {
+		t.Fatal("invalid released snapshot header")
+	}
+	for id, entry := range old.IDs {
+		if id == "" || len(id) > 128 || entry.Expires <= 0 ||
+			(entry.Phase != "writing" && entry.Phase != "written" && entry.Phase != "reported") {
+			t.Fatalf("invalid released delivery %q", id)
+		}
+	}
+	if e := old.IDs["delivery"]; e.Session != idle.Key || e.Kind != "thread-message" || e.Phase != "written" {
+		t.Fatalf("missing thread delivery: %+v", e)
+	}
+	for key, m := range old.Members {
+		digest := sha256.Sum256([]byte(m.ProcStart))
+		want := fmt.Sprintf("%d-%x", m.PID, digest[:4])
+		if m.ThreadID != "" {
+			digest = sha256.Sum256([]byte(m.ThreadID))
+			want = fmt.Sprintf("%d-%x", 1<<32+uint64(binary.BigEndian.Uint32(digest[:4])), digest[4:8])
+		}
+		if m.PID <= 0 || m.ProcStart == "" || key != m.Key || key != want {
+			t.Fatalf("released reader rejects member %q with derived key %q", key, want)
+		}
+	}
+	if len(old.Members) != 2 || old.Members["7-cced28c6"].PID != 7 || old.Members["4511298924-a649396e"].PID != 8 {
+		t.Fatal("released members lost")
+	}
+	check(store.Lock())
+	members, err := store.Members()
+	check(err)
+	if len(members) != 3 || !slices.Contains(members, idle) {
+		t.Fatalf("missing members after restart: %+v", members)
 	}
 }

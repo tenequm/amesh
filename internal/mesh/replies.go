@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,7 @@ func (b *Backend) native(ctx context.Context, log, id string, e relay.Event) err
 	if err != nil {
 		return err
 	}
+	s = b.boundSession(s)
 	key := s.MeshKey()
 	ep, ok := b.endpoint(id)
 	if s.PID != e.Peer.PID || !b.IsMember(s.Key) || !b.eligible(s) || !ok || !slices.Contains(ep.parties, key) {
@@ -158,8 +160,14 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		msg.FromName = ep.ref.Name
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, Session: n.session, Log: conn.Log, Message: msg, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond}
-	if s.Codex {
-		return b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, err := b.writeThread(ctx, s, d); return err })
+	if s.Codex || idleT3(s) {
+		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, e := b.writeThread(ctx, s, d); return e })
+		if err != nil && idleT3(s) && ctx.Err() == nil {
+			// A notice needs no reply, and an unacknowledged one would replay and stall the event stream until the thread can take it.
+			slog.Info("T3 notice not queued", "session", n.session, "error", err)
+			return nil
+		}
+		return err
 	}
 	return b.relays.WriteNotice(ctx, d, source, n.cause, n.peer, n.detail)
 }

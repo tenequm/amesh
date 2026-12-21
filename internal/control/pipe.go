@@ -10,38 +10,58 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/mcpserver"
+	"github.com/tenequm/amesh/internal/registry"
 )
 
 func dialPipe(ctx context.Context, socket string, args []string, reconnect bool) (*bufferedConn, error) {
+	thread := os.Getenv("T3CODE_THREAD_ID")
+	if len(args) != 0 || !registry.ValidT3ThreadID(thread) {
+		thread = ""
+	}
+	conn, status, err := upgradePipe(ctx, socket, args, thread, reconnect)
+	if thread != "" && status == http.StatusBadRequest {
+		// A daemon older than T3 thread support refuses the parameter; the session still joins under its process identity.
+		conn, _, err = upgradePipe(ctx, socket, args, "", reconnect)
+	}
+	return conn, err
+}
+
+func upgradePipe(ctx context.Context, socket string, args []string, thread string, reconnect bool) (*bufferedConn, int, error) {
 	q := url.Values{"arg": args}
+	if thread != "" {
+		q.Set("t3Thread", thread)
+	}
 	if reconnect {
 		q.Set("reconnect", "1")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://amesh.localhost/amesh/mcp?"+q.Encode(), nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", "mcp-stdio")
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	reader := bufio.NewReader(conn)
+	status := 0
 	if err = req.Write(conn); err == nil {
 		var resp *http.Response
 		resp, err = http.ReadResponse(reader, req)
 		if err == nil {
 			defer resp.Body.Close()
+			status = resp.StatusCode
 			if resp.StatusCode == http.StatusSwitchingProtocols && strings.EqualFold(resp.Header.Get("Upgrade"), "mcp-stdio") && headerToken(resp.Header.Values("Connection"), "upgrade") {
-				return &bufferedConn{conn, reader}, nil
+				return &bufferedConn{conn, reader}, status, nil
 			}
 			var refusal contract.LocalError
 			if e := json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&refusal); e == nil && refusal.Message != "" {
@@ -52,7 +72,7 @@ func dialPipe(ctx context.Context, socket string, args []string, reconnect bool)
 		}
 	}
 	_ = conn.Close()
-	return nil, err
+	return nil, status, err
 }
 
 func initialDial(ctx context.Context, dial func(context.Context) (*bufferedConn, error)) (*bufferedConn, error) {

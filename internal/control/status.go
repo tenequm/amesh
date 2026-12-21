@@ -56,10 +56,10 @@ func (d *daemon) status(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Lock()
 	for reg := range d.pipes {
-		s := byKey[reg.key]
+		s, found := byKey[reg.key]
 		key := reg.key.MeshKey()
-		if s.Codex {
-			key = s.MeshKey()
+		if found {
+			key = d.mesh.SessionKey(s)
 		}
 		pipes = append(pipes, pipeStatus{key, s.Name, s.SessionID, s.ConfigDir, reg.parent})
 	}

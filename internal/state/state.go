@@ -14,6 +14,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const ThreadMessage = "thread-message"
+
 const (
 	recordFile = "delivered.json"
 	maxClaims  = 32768
@@ -36,7 +38,26 @@ type Registration struct {
 	Project    string `json:"project,omitempty"`
 }
 
+// Status is left out: restore derives it, and storing it would rewrite the file on every busy and idle flip.
+type T3Session struct {
+	SessionID  string `json:"sessionId,omitempty"`
+	Name       string `json:"name,omitempty"`
+	NameSource string `json:"nameSource,omitempty"`
+	Project    string `json:"project,omitempty"`
+	Entrypoint string `json:"entrypoint,omitempty"`
+	ClaudeCode string `json:"claudeCode,omitempty"`
+	StartedAt  int64  `json:"startedAt,omitempty"`
+}
+
+type T3Member struct {
+	ID        string    `json:"id"`
+	CWD       string    `json:"cwd"`
+	IdleSince time.Time `json:"idleSince,omitzero"`
+	Session   T3Session `json:"session"`
+}
+
 type Member struct {
+	T3           T3Member     `json:"t3,omitzero"`
 	ThreadID     string       `json:"threadId,omitempty"`
 	Registration Registration `json:"registration,omitzero"`
 	ConfigDir    string       `json:"configDir,omitempty"`
@@ -60,6 +81,12 @@ type snapshot struct {
 	Log     string            `json:"log"`
 	IDs     map[string]Entry  `json:"ids"`
 	Members map[string]Member `json:"members"`
+}
+
+// Older daemons recompute every key in members from a process or Codex identity.
+type diskSnapshot struct {
+	snapshot
+	T3Members map[string]Member `json:"t3Members,omitempty"`
 }
 
 type Store struct {
@@ -137,10 +164,11 @@ func (s *Store) Close() error {
 }
 
 func readSnapshot(raw []byte) (snapshot, error) {
-	var data snapshot
-	if err := json.Unmarshal(raw, &data); err != nil {
-		return data, err
+	var disk diskSnapshot
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return snapshot{}, err
 	}
+	data := disk.snapshot
 	if data.Version == 0 {
 		// Legacy claims contain no session key. Keep replay protection until they expire.
 		var legacy map[string]int64
@@ -159,6 +187,12 @@ func readSnapshot(raw []byte) (snapshot, error) {
 		if id == "" || len(id) > maxID || entry.Expires <= 0 || (entry.Phase != Writing && entry.Phase != Written && entry.Phase != Reported) {
 			return data, errors.New("invalid delivered-id entry")
 		}
+	}
+	for key, member := range disk.T3Members {
+		if _, exists := data.Members[key]; exists || member.T3.ID == "" {
+			return data, errors.New("invalid persisted T3 member")
+		}
+		data.Members[key] = member
 	}
 	for key, member := range data.Members {
 		if key != member.Key || !member.valid() {
@@ -221,7 +255,7 @@ func (s *Store) BeginWrite(log, id, session string, expiresAt time.Time, kind st
 	}
 	prior, exists := s.data.IDs[id]
 	exists = exists && prior.Expires > now.UnixNano()
-	if kind != "message" && kind != "notice" {
+	if kind != "message" && kind != ThreadMessage && kind != "notice" {
 		return false, errors.New("invalid entry kind")
 	}
 	if exists {
@@ -402,7 +436,19 @@ func (s *Store) persist(next snapshot) error {
 	if err != nil {
 		return err
 	}
-	err = json.NewEncoder(f).Encode(next)
+	disk := diskSnapshot{snapshot: next}
+	for key, member := range next.Members {
+		if member.T3.ID == "" {
+			continue
+		}
+		if disk.T3Members == nil {
+			disk.T3Members = make(map[string]Member)
+			disk.Members = maps.Clone(next.Members)
+		}
+		disk.T3Members[key] = member
+		delete(disk.Members, key)
+	}
+	err = json.NewEncoder(f).Encode(disk)
 	if err == nil {
 		err = f.Sync()
 	}

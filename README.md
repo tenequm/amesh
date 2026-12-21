@@ -55,6 +55,16 @@ In that config directory's `settings.json`:
 
 The `PreToolUse` hook keeps the mesh tools away from subagents. The `UserPromptSubmit` hook tells the daemon when a person typed in a session, which resets the hop limit of that session's conversations. If you run Claude Code with more than one config directory (`CLAUDE_CONFIG_DIR`), list them all in `AMESH_CLAUDE_CONFIG_DIRS`.
 
+### T3 Code threads
+
+When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint and only when no other Claude session is an ancestor of the caller, because a Claude session started inside a T3 thread inherits the variable. While the thread's Claude process runs, another process reporting the same thread keeps its own identity. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
+
+T3 Code writes the prompts its user types with no `origin` in the transcript. For a top-level `t3-code` session (no Claude session among its ancestors), the daemon therefore counts an unattributed prompt as a human turn unless it starts with T3 Code's `[T3 Code: ` sender note, which T3 Code adds to prompts that another thread, a scheduled task or its tools sent. T3 Code leaves the note off a prompt that starts with a slash command or a `$skill` mention, so such an agent-sent prompt still counts as human. When the user types into an idle thread, T3 Code starts Claude with the prompt before its mesh pipe connects; the daemon waits for the pipe and then resets the thread's hop limit. A prompt sent while an MCP app has set model context arrives as several text blocks and does not reset the limit.
+
+A running Claude process receives peer messages on its native socket. After the daemon observes its exit, the thread stays listed as `idle` for 24 hours, matching the hub queue lifetime. During this window, amesh passes the same peer envelope and reply instructions to `t3 thread send <threadId> -` on stdin. A successful send means T3 Code queued the turn. Before sending, amesh reads the thread with `t3 thread show <threadId> --messages 0 --json` and sends nothing while the thread waits on its user's answer, because T3 Code would take the message as that answer: a message from the hub is dropped with `route_failed`, a send from this machine is refused with the reason, and an amesh notice is skipped. Reattaching the thread clears its idle deadline. Claude sessions without a reported thread ID follow the usual process lifetime.
+
+Set `AMESH_T3_BIN` if the daemon's service cannot locate the T3 CLI on its `PATH`. If T3 Code uses a custom data directory, set `T3CODE_HOME` in the daemon's environment so the CLI reaches the same threads.
+
 ## Connect Codex
 
 Add a user-scope MCP server in the Codex configuration:
@@ -99,6 +109,7 @@ Flags override environment variables. Global flags go before the subcommand. `da
 | `-socket-path` | `AMESH_SOCKET_PATH` | `amesh.sock` in the state directory |
 | `-claude-config-dirs` | `AMESH_CLAUDE_CONFIG_DIRS` | `~/.claude` |
 | `-codex-homes` | `AMESH_CODEX_HOMES` | `CODEX_HOME` if absolute, otherwise `~/.codex` |
+| `-t3-bin` | `AMESH_T3_BIN` | `t3`, looked up in `PATH` |
 | `-codex-bin` | `AMESH_CODEX_BIN` | `codex`, looked up in `PATH` |
 | `-exclude` | `AMESH_EXCLUDE` | No exclusion roots |
 | `-machine-name` | `AMESH_MACHINE_NAME` | Empty until you enroll |
