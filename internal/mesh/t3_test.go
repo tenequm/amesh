@@ -483,6 +483,18 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 	if err != nil || string(argv) != t3ShowArgs+t3SendArgs+t3ShowArgs+t3SendArgs+t3ShowArgs {
 		t.Fatalf("pending request reached thread send: argv %q: %v", argv, err)
 	}
+	n, err := noticeEvent(contract.EventStreamItem{Event: "limit", Data: string(hubtest.Example(t, "eventLimit"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.session = s.MeshKey()
+	if err = b.writeNotice(t.Context(), conn, n); err != nil {
+		t.Fatal("a notice to a thread waiting on its user stalled the event stream:", err)
+	}
+	argv, err = os.ReadFile(filepath.Join(filepath.Dir(b.cfg.T3Bin), "argv"))
+	if err != nil || string(argv) != t3ShowArgs+t3SendArgs+t3ShowArgs+t3SendArgs+t3ShowArgs+t3ShowArgs {
+		t.Fatalf("pending request reached thread send with a notice: argv %q: %v", argv, err)
+	}
 }
 
 func TestQueueT3Outcomes(t *testing.T) {
