@@ -851,6 +851,7 @@ const (
 	DropReasonRouteFailed                       DropReason                           = "route_failed"
 	SpawnClientClaude                           SpawnClient                          = "claude"
 	SpawnClientCodex                            SpawnClient                          = "codex"
+	SpawnClientAgy                              SpawnClient                          = "agy"
 	AgentStatePending                           AgentState                           = "pending"
 	AgentStateStarted                           AgentState                           = "started"
 	AgentStateStopped                           AgentState                           = "stopped"

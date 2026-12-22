@@ -75,7 +75,7 @@ type SpawnBackend interface {
 	StopAgent(context.Context, registry.Session, contract.McpStopAgentArguments) contract.McpStopAgentResult
 }
 
-var spawnAgent = mcp.Tool{Name: "spawn_agent", Description: "Start a new Claude Code or Codex agent in a project folder, on this machine or another one, and give it a task. It keeps running until stop_agent closes it. Its answers arrive as messages; send more with send_message.", InputSchema: json.RawMessage(`{
+var spawnAgent = mcp.Tool{Name: "spawn_agent", Description: "Start a new Claude Code, Codex or Antigravity agent in a project folder, on this machine or another one, and give it a task. It keeps running until stop_agent closes it. Its answers arrive as messages; send more with send_message.", InputSchema: json.RawMessage(`{
   "type": "object",
   "properties": {
     "project": {
@@ -103,8 +103,8 @@ var spawnAgent = mcp.Tool{Name: "spawn_agent", Description: "Start a new Claude 
     },
     "client": {
       "type": "string",
-      "description": "Coding agent to run: claude or codex. Default: claude.",
-      "enum": ["claude", "codex"],
+      "description": "Coding agent to run: claude, codex or agy. Default: claude.",
+      "enum": ["claude", "codex", "agy"],
       "x-amesh-open": false
     },
     "model": {
@@ -282,7 +282,7 @@ func Serve(ctx context.Context, stream io.ReadWriteCloser, caller Caller, parent
 	enabled = enabled && parentID == "" && spawn.SpawnEnabled()
 	instructions := meshInstructions
 	if enabled {
-		instructions += " Use spawn_agent to start a new Claude Code or Codex agent in a project on this or another machine and stop_agent to close one you no longer need. Each time a launched agent finishes a turn, its final message comes back to the session that launched it; talk to it with send_message."
+		instructions += " Use spawn_agent to start a new Claude Code, Codex or Antigravity agent in a project on this or another machine and stop_agent to close one you no longer need. Each time a launched agent finishes a turn, its final message comes back to the session that launched it; talk to it with send_message."
 	}
 	if parentID != "" {
 		instructions = laneInstructions
