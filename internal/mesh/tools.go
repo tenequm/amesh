@@ -374,10 +374,10 @@ func (b *Backend) sendLocalID(ctx context.Context, s registry.Session, target me
 			return refused("Could not queue a turn for "+target.address+": "+err.Error(), nil), nil
 		}
 		return refused("The message could not be written to "+target.address+".", nil), nil
+	case queued && receiver.Threaded() && receiver.LaunchSession != "":
+		note = "Sent to " + target.address + ". It joins the running turn, or starts one if the agent is idle."
 	case queued && receiver.Agy && !viaT3(receiver):
 		note = "Queued for " + target.address + ". It arrives with the next model call of that session."
-	case queued && receiver.Codex && receiver.LaunchSession != "":
-		note = "Sent to " + target.address + ". It joins the running turn, or starts one if the agent is idle."
 	case queued:
 		note = "Queued for the next idle turn of " + target.address + "."
 	}

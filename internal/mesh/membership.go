@@ -76,8 +76,8 @@ func (b *Backend) SessionKey(s registry.Session) string { return b.boundSession(
 func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
 	if s.Agy {
 		if a, ok := b.agyProcessLocked(s.Key); ok {
-			if a.Session.SessionID == s.SessionID {
-				return b.members[a.Session.MeshKey()].session
+			if m, member := b.members[a.Session.MeshKey()]; member && a.Session.SessionID == s.SessionID {
+				return m.session
 			}
 			return s
 		}

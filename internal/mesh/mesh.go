@@ -127,7 +127,7 @@ func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 		}
 	}
 	b.mu.Unlock()
-	if a, ok := b.agent(key); ok && !a.codex() {
+	if a, ok := b.agent(key); ok && !a.threaded() {
 		if err = b.update(a.ID, func(v *launch) { v.Turn = true; v.Notice = false }); err != nil {
 			return err
 		}

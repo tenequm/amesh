@@ -21,6 +21,7 @@ import (
 	"github.com/tenequm/amesh/internal/hub/hubtest"
 	"github.com/tenequm/amesh/internal/mcpserver"
 	"github.com/tenequm/amesh/internal/registry"
+	"github.com/tenequm/amesh/internal/relay"
 )
 
 func fakeAgy(t *testing.T, b *Backend, mode string) string {
@@ -36,7 +37,8 @@ read -r mode < mode
 case "$mode" in
  login) echo 'sign in required' >&2; exit 1 ;;
  early) printf 'starting\ninvalid model\n' >&2; exit 1 ;;
- auto) echo 'Auto mode is not available here' >&2 ;;
+ auto) echo 'warning: --mode auto is not available: no sandbox; continuing in the default mode.' >&2 ;;
+ noise) echo 'Auto-update is disabled' >&2 ;;
 esac
 echo '{"event":"init","conversation_id":"11111111-2222-4333-8444-555555555555"}'
 IFS= read -r line || exit 1
@@ -46,6 +48,9 @@ case "$mode" in
  child)
    sh -c 'trap "" TERM; echo $$ >child; exec sleep 30' &
    wait ;;
+ left) sh -c 'echo $$ >child; exec sleep 30' >/dev/null 2>&1 & while test ! -s child; do sleep .02; done ;;
+ linger) printf '{"event":"result","result":{"status":"SUCCESS","response":"finished work"}}\n'; touch lingering; exec sleep 30 ;;
+ interrupted) trap 'echo "{\"event\":\"result\",\"result\":{\"status\":\"INTERRUPTED\"}}"; exit 1' TERM; touch lingering; while :; do sleep .02; done ;;
  wait) while test ! -f finish; do sleep .02; done ;;
  fail) echo '{"event":"result","result":{"status":"ERROR","error":"limit"}}'; exit 1 ;;
  crash) exit 1 ;;
@@ -57,7 +62,7 @@ printf '{"event":"result","result":{"status":"SUCCESS","response":"answer %s"}}\
 		b.wakes.Wait()
 		for _, a := range b.agents {
 			if a.AgyRun != nil {
-				if err := a.AgyRun.terminate(context.Background()); err != nil {
+				if err := a.AgyRun.end(context.Background()); err != nil {
 					t.Error(err)
 				}
 				a.AgyRun.remove()
@@ -100,7 +105,7 @@ func noAgyFiles(t *testing.T, b *Backend) {
 }
 
 func TestAgyLaunchRefused(t *testing.T) {
-	for mode, want := range map[string]string{"auto": "Auto mode is not available here", "login": "sign in required", "early": "invalid model"} {
+	for mode, want := range map[string]string{"auto": "warning: --mode auto is not available: no sandbox; continuing in the default mode.", "login": "sign in required", "early": "invalid model"} {
 		t.Run(mode, func(t *testing.T) {
 			b, _, caller, _, _, _ := localAgent(t)
 			dir := fakeAgy(t, b, mode)
@@ -137,7 +142,7 @@ func TestAgyOffer(t *testing.T) {
 }
 
 func TestAgyTurnResults(t *testing.T) {
-	for mode, want := range map[string]string{"ok": "answer", "fail": "worker stopped: limit", "crash": "worker stopped: agy ended during its turn.", "denied": "write_file"} {
+	for mode, want := range map[string]string{"ok": "answer", "noise": "answer", "fail": "worker stopped: limit", "crash": "worker stopped: agy ended during its turn.", "denied": "write_file"} {
 		t.Run(mode, func(t *testing.T) {
 			b, _, caller, _, _, replies := localAgent(t)
 			dir := fakeAgy(t, b, mode)
@@ -312,6 +317,9 @@ func TestAgyUntakenAndConcurrent(t *testing.T) {
 	if !strings.Contains(agyFile(dir, "args"), "--conversation "+a.Session.SessionID) {
 		t.Fatal("did not resume")
 	}
+	if strings.Count(agyFile(dir, "inputs"), "You were launched through amesh by") != 2 {
+		t.Fatal("resumed process got no note")
+	}
 	if err := os.Remove(dir + "/finish"); err != nil {
 		t.Fatal(err)
 	}
@@ -346,18 +354,10 @@ func TestAgyCloseGroup(t *testing.T) {
 	b, _, caller, _, _, _ := localAgent(t)
 	dir := fakeAgy(t, b, "child")
 	a := spawnAgy(t, b, caller)
-	waitAgent(t, func() bool { return agyFile(dir, "child") != "" })
-	child, err := strconv.Atoi(strings.TrimSpace(agyFile(dir, "child")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	start, err := registry.ProcessStart(child)
-	if err != nil {
-		t.Fatal(err)
-	}
+	child, start := agyChild(t, dir)
 	reused := *a.AgyRun
 	reused.Key.ProcStart += "different"
-	if err = reused.terminate(t.Context()); err != nil {
+	if err := reused.end(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if live, _ := a.AgyRun.alive(); !live {
@@ -491,5 +491,256 @@ func TestAgyNegotiation(t *testing.T) {
 		if supported && value((<-requests).Client) != "agy" {
 			t.Fatal("missing client")
 		}
+	}
+}
+
+func agyChild(t *testing.T, dir string) (int, string) {
+	t.Helper()
+	waitAgent(t, func() bool { return agyFile(dir, "child") != "" })
+	child, err := strconv.Atoi(strings.TrimSpace(agyFile(dir, "child")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := registry.ProcessStart(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return child, start
+}
+
+func closeAgy(t *testing.T, b *Backend, caller registry.Session, a launch) {
+	t.Helper()
+	if res := b.StopAgent(t.Context(), caller, contract.McpStopAgentArguments{Address: a.Address}); !res.Stopped {
+		t.Fatal("close", value(res.Reason))
+	}
+	b.wakes.Wait()
+	noAgyFiles(t, b)
+}
+
+func TestAgyCloseEndsEarlierCommands(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	dir := fakeAgy(t, b, "left")
+	a := spawnAgy(t, b, caller)
+	child, start := agyChild(t, dir)
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	inboxFrame(t, replies)
+	if live, _ := registry.ProcessStart(child); live != start || b.countsTowardLimit(b.record(a.ID)) {
+		t.Fatal("ended a command without a close")
+	}
+	restoreAgy(t, b)
+	closeAgy(t, b, caller, a)
+	waitAgent(t, func() bool { live, _ := registry.ProcessStart(child); return live != start })
+}
+
+func TestAgySurvivorsNeedARecentLook(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	dir := fakeAgy(t, b, "left")
+	a := spawnAgy(t, b, caller)
+	agyChild(t, dir)
+	waitAgent(t, func() bool { live, _ := a.AgyRun.alive(); return !live })
+	restored := *a.AgyRun
+	restored.exit = nil
+	restored.seen = time.Now()
+	if group, err := restored.survivors(); err != nil || len(group) == 0 {
+		t.Fatal("missed the command after a restart", err)
+	}
+	restored.seen = time.Now().Add(-time.Hour)
+	if group, err := restored.survivors(); err != nil || len(group) != 0 {
+		t.Fatal("trusted an old group number", err)
+	}
+	if group, err := groupMembers(a.AgyRun.Key.PID, []registry.Key{{PID: a.AgyRun.Key.PID, ProcStart: "another"}}); err != nil || len(group) != 0 {
+		t.Fatal("trusted a foreign group", err)
+	}
+	if group, err := a.AgyRun.survivors(); err != nil || len(group) == 0 {
+		t.Fatal("missed the command", err)
+	}
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	closeAgy(t, b, caller, a)
+}
+
+func TestAgyCloseKeepsFinishedAnswer(t *testing.T) {
+	for _, mode := range []string{"linger", "interrupted"} {
+		t.Run(mode, func(t *testing.T) {
+			b, _, caller, _, _, replies := localAgent(t)
+			dir := fakeAgy(t, b, mode)
+			a := spawnAgy(t, b, caller)
+			waitAgent(t, func() bool { _, err := os.Stat(dir + "/lingering"); return err == nil })
+			closeAgy(t, b, caller, a)
+			if mode == "linger" && !strings.Contains(inboxFrame(t, replies), "finished work") {
+				t.Fatal("answer lost")
+			}
+			if len(replies) != 0 {
+				t.Fatal("close reported as a failed turn", inboxFrame(t, replies))
+			}
+		})
+	}
+}
+
+func TestAgyWorksAfterFailedClose(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	dir := fakeAgy(t, b, "wait")
+	a := spawnAgy(t, b, caller)
+	group, err := a.AgyRun.members()
+	if err != nil || len(group) == 0 {
+		t.Fatal("missing group", err)
+	}
+	if err = b.update(a.ID, func(v *launch) {
+		run := *v.AgyRun
+		run.Group = group
+		v.AgyRun, v.State = &run, "closing"
+		v.reopen()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	putFake(t, dir+"/finish", "")
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	if !strings.Contains(inboxFrame(t, replies), "answer") {
+		t.Fatal("answer lost")
+	}
+}
+
+func TestAgyFailedLaunchIsEndedLater(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	fakeAgy(t, b, "wait")
+	projects, _ := b.projects()
+	a := launch{ID: uuid.NewString(), Name: "worker", Project: "app", Client: new(contract.SpawnClientAgy), State: "launching", Folder: projects["app"], Local: caller.MeshKey(), Started: time.Now().UnixMilli()}
+	if err := b.saveLocked(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.driver(a).startAndFind(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	r := b.record(a.ID).AgyRun
+	brief := relay.Delivery{ID: a.ID, ReplyAddress: b.members[caller.MeshKey()].address}
+	if err := b.update(a.ID, func(v *launch) {
+		v.fail("launch_failed", "test", nil)
+		v.Report = false
+		v.Held = []relay.Delivery{brief}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	if alive, err := r.alive(); err != nil || alive || b.record(a.ID).AgyRun != nil || len(b.record(a.ID).Held) != 0 {
+		t.Fatal("failed launch still runs", err)
+	}
+	if len(replies) != 0 {
+		t.Fatal("second report of the failed launch")
+	}
+	noAgyFiles(t, b)
+}
+
+func TestAgyProcessWithoutMessageIsEnded(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	dir := fakeAgy(t, b, "ok")
+	a := spawnAgy(t, b, caller)
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	inboxFrame(t, replies)
+	r, err := (agyAgent{b}).start(t.Context(), b.record(a.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	if alive, e := r.alive(); e != nil || alive {
+		t.Fatal("stale process kept", e)
+	}
+	sendMore(t, b, caller, a)
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" && wakes(t, dir+"/inputs") == 2 })
+	if !strings.Contains(inboxFrame(t, replies), "answer") {
+		t.Fatal("no answer after a stale process")
+	}
+	noAgyFiles(t, b)
+}
+
+func TestAgySweepsOrphanedOutput(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	dir := fakeAgy(t, b, "wait")
+	a := spawnAgy(t, b, caller)
+	orphan := b.cfg.StateDir + "/agy-" + uuid.NewString()
+	other := b.cfg.StateDir + "/agy-notes.out"
+	for _, name := range []string{orphan + ".out", orphan + ".err", other} {
+		putFake(t, name, "text")
+	}
+	restoreAgy(t, b)
+	left, err := filepath.Glob(b.cfg.StateDir + "/agy-*")
+	want := []string{a.AgyRun.Out, a.AgyRun.Err, other}
+	slices.Sort(left)
+	slices.Sort(want)
+	if err != nil || !slices.Equal(left, want) {
+		t.Fatal("wrong files left", left, err)
+	}
+	putFake(t, dir+"/finish", "")
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+}
+
+func TestAgyRepeatedMessageIsHeldOnce(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	fakeAgy(t, b, "wait")
+	a := spawnAgy(t, b, caller)
+	d := relay.Delivery{ID: uuid.NewString()}
+	if err := b.delivered(d); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if held, err := b.holdAgentLocked(b.agents[a.ID], d); err != nil || held || len(b.agents[a.ID].Held) != 0 {
+		t.Fatal("delivered message held again", err)
+	}
+}
+
+func TestAgyHeldAfterHubLaunchEnds(t *testing.T) {
+	reports := make(chan contract.StateReport, 4)
+	b, _ := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/sessions/{key}/end": func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("{}")) },
+		"POST /peer/reports": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.ReportsRequest
+			json.NewDecoder(r.Body).Decode(&req)
+			var report contract.StateReport
+			json.Unmarshal(req.Reports[0], &report)
+			reports <- report
+			json.NewEncoder(w).Encode(contract.ReportsResponse{Results: []contract.ReportsResponseResultsItem{{ID: report.ID, Applied: true, State: new(contract.DeliveryState(report.State))}}})
+		},
+	})
+	fakeClaude(t, b)
+	fakeAgy(t, b, "wait")
+	conn, _ := b.client.Connection()
+	if err := b.prepareLog(t.Context(), conn); err != nil {
+		t.Fatal(err)
+	}
+	s := registry.Session{Agy: true, SessionID: uuid.NewString(), Name: "worker", Project: "app", CWD: b.cfg.StateDir + "/work/app"}
+	s.LaunchSession = s.SessionID
+	a := launch{ID: uuid.NewString(), Name: "worker", Client: new(contract.SpawnClientAgy), Launcher: contract.EndpointRef{ID: "pe_abcdefghijk", Name: "atlas", Peer: "atlas"}, State: "closing", CloseID: uuid.NewString(), CloseLog: "lg_replaced", Address: "worker@app:mac", Session: s, Taken: 1}
+	a.Held = []relay.Delivery{{ID: uuid.NewString(), Log: "lg_replaced", Session: s.MeshKey(), ReplyTo: a.Launcher.ID}}
+	b.mu.Lock()
+	err := b.saveLocked(a)
+	b.hostThreadLocked(a)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.synchronized = true
+	b.runAgents()
+	b.wakes.Wait()
+	if b.record(a.ID).State != "closed" {
+		t.Fatal("close of a replaced log never finished")
+	}
+	for len(reports) > 0 {
+		<-reports
+	}
+	a.ID, a.State, a.Taken = uuid.NewString(), "failed", 0
+	a.Held = []relay.Delivery{{ID: a.ID, Log: conn.Log, Session: s.MeshKey(), ReplyTo: a.Launcher.ID}}
+	b.mu.Lock()
+	err = b.saveLocked(a)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	if len(reports) != 1 {
+		t.Fatal("hub launcher not told about its brief", len(reports))
+	}
+	if report := <-reports; report.ID != a.ID || report.State != "dropped" {
+		t.Fatal("wrong report", report.State)
 	}
 }

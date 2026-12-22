@@ -48,22 +48,24 @@ func (b *Backend) driver(a launch) agentDriver {
 }
 
 type threadRecord struct {
-	Agent *launch `json:"codex,omitempty"`
+	Codex *launch `json:"codex,omitempty"`
 	Agy   *launch `json:"agy,omitempty"`
 }
 
 type launch struct {
-	AgyRun         *agyRun         `json:"agyRun,omitzero"`
-	Taken          int             `json:"taken,omitzero"` // Prefix of Held already taken by agy, awaiting delivery reports.
-	Loaded         bool            `json:"loaded,omitzero"`
-	ArchivePending bool            `json:"archivePending,omitzero"`
-	LastTurn       string          `json:"lastTurn,omitzero"`
-	ActiveTurn     string          `json:"activeTurn,omitzero"`
-	Pending        string          `json:"pending,omitzero"`
-	Unseen         []submission    `json:"unseen,omitzero"`
-	Resent         map[string]bool `json:"resent,omitzero"`
-	Interrupted    time.Time       `json:"interrupted,omitzero"`
-	Notices        map[string]bool `json:"notices,omitzero"`
+	AgyRun *agyRun `json:"agyRun,omitzero"`
+	// What earlier turns left running, by process group, so that a close ends it too.
+	AgyLeft        map[int][]registry.Key `json:"agyLeft,omitempty"`
+	Taken          int                    `json:"taken,omitzero"` // Prefix of Held already taken by agy, awaiting delivery reports.
+	Loaded         bool                   `json:"loaded,omitzero"`
+	ArchivePending bool                   `json:"archivePending,omitzero"`
+	LastTurn       string                 `json:"lastTurn,omitzero"`
+	ActiveTurn     string                 `json:"activeTurn,omitzero"`
+	Pending        string                 `json:"pending,omitzero"`
+	Unseen         []submission           `json:"unseen,omitzero"`
+	Resent         map[string]bool        `json:"resent,omitzero"`
+	Interrupted    time.Time              `json:"interrupted,omitzero"`
+	Notices        map[string]bool        `json:"notices,omitzero"`
 
 	contract.SpawnEvent `json:"spawn"`
 	Socket              string               `json:"socket,omitzero"`
@@ -140,7 +142,7 @@ func (b *Backend) saveLocked(a launch) error {
 	// Older daemons must not try to resume or stop these records with the Claude CLI.
 	var disk any = a
 	if a.codex() {
-		disk = threadRecord{Agent: &a}
+		disk = threadRecord{Codex: &a}
 	} else if a.agy() {
 		disk = threadRecord{Agy: &a}
 	}
@@ -183,8 +185,8 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 		if wrapper.Agy != nil {
 			a = *wrapper.Agy
 		}
-		if wrapper.Agent != nil {
-			a = *wrapper.Agent
+		if wrapper.Codex != nil {
+			a = *wrapper.Codex
 		}
 		if a.State == "launching" {
 			a.Attempted = true
@@ -198,7 +200,7 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 			if a.active() && a.State != "launching" && !a.Removed {
 				b.hostThreadLocked(a)
 				if a.AgyRun != nil && b.trackAgy != nil {
-					b.trackAgy(a.Session.Key, a.Session.SessionID, a.Folder)
+					b.trackAgy(a.AgyRun.Key, a.Session.SessionID, a.Folder)
 				}
 			}
 			continue
@@ -233,6 +235,7 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 			b.recovered[id] = true
 		}
 	}
+	b.sweepAgyFiles()
 	return nil
 }
 
@@ -430,6 +433,9 @@ func (a *launch) fail(reason contract.AgentReason, message string, known []strin
 	a.Report = true
 }
 
+// errWaiting holds messages until the agent's last turn is settled.
+var errWaiting = errors.New("waiting for the agent's turn")
+
 // One worker owns the CLI for an agent. The stream can append messages or mark it closing during a wake.
 func (b *Backend) scheduleLocked(id string) {
 	if b.jobs[id] {
@@ -574,6 +580,11 @@ func (b *Backend) drive(ctx context.Context, id string) error {
 			return err
 		}
 		return b.flushAgent(ctx, id, blocked)
+	}
+	if a.AgyRun != nil {
+		if err := b.driver(a).stopFailedLaunch(ctx, id); err != nil {
+			return err
+		}
 	}
 	if a.ArchivePending {
 		err := b.driver(a).stopFailedLaunch(ctx, id)
@@ -732,10 +743,6 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 				a.State = "idle"
 			}
 		}
-		if a.agy() {
-			b.mu.Unlock()
-			return b.holdAgyDelivery(ctx, s, d, "")
-		}
 		defer b.mu.Unlock()
 		return b.holdAgentLocked(a, d)
 	}
@@ -762,6 +769,12 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 }
 
 func (b *Backend) holdAgentLocked(a launch, d relay.Delivery) (bool, error) {
+	if a.agy() && d.Log == "" {
+		// A hook takes held messages without another look, and an answer can come again after a restart.
+		if known, err := b.store.Contains("", d.ID); known || err != nil {
+			return false, err
+		}
+	}
 	if !slices.ContainsFunc(a.Held, func(h relay.Delivery) bool { return h.ID == d.ID }) {
 		if a.agy() && a.State == "launching" && d.FromLauncher && !d.Notice && (len(a.Held) == 0 || !a.Held[0].FromLauncher || a.Held[0].Notice || d.ID == a.ID) {
 			a.Held = append([]relay.Delivery{d}, a.Held...)
@@ -844,18 +857,18 @@ func (b *Backend) dropHeld(ctx context.Context, id string) error {
 		return nil
 	}
 	for i, d := range a.Held {
+		if a.threaded() && d.Log != "" && b.replacedLog(d.Log) {
+			continue
+		}
 		if i < a.Taken {
 			if err := b.delivered(d); err != nil {
 				return err
 			}
 		}
-		if d.Notice {
-			continue
+		if d.Notice || a.agy() && a.State == "failed" && d.ID == a.ID && d.Log == "" {
+			continue // The answer to a launch on this machine already told its launcher. A hub takes no failure after its "started".
 		}
 		if a.threaded() {
-			if d.Log != "" && b.replacedLog(d.Log) {
-				continue
-			}
 			known, err := b.store.Contains(d.Log, d.ID)
 			if err != nil {
 				return err
@@ -1052,6 +1065,20 @@ func (b *Backend) acceptStop(ctx context.Context, key, id, log string) error {
 	return nil
 }
 
+// reopen returns an agent to work after a failed close.
+func (a *launch) reopen() {
+	a.State = "running"
+	if !a.threaded() && a.Session.SocketPath == "" || a.codex() && !a.Loaded || a.agy() && a.AgyRun == nil {
+		a.State = "idle"
+	}
+	a.CloseID = ""
+	if a.AgyRun != nil {
+		run := *a.AgyRun
+		run.Group = nil // Its turn goes on, and a later close looks at the group again.
+		a.AgyRun = &run
+	}
+}
+
 func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 	key := a.Session.MeshKey()
 	if !a.Removed {
@@ -1067,13 +1094,7 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 			if err = b.finish(ctx, a.CloseLog, result); err != nil {
 				return err
 			}
-			return b.update(a.ID, func(v *launch) {
-				v.State = "running"
-				if !v.threaded() && v.Session.SocketPath == "" || v.codex() && !v.Loaded || v.agy() && v.AgyRun == nil {
-					v.State = "idle"
-				}
-				v.CloseID = ""
-			})
+			return b.update(a.ID, (*launch).reopen)
 		}
 		a.Kept = kept
 		if err = b.update(a.ID, func(v *launch) { v.Removed = true; v.Kept = a.Kept }); err != nil {

@@ -31,21 +31,7 @@ type agyWake struct {
 
 // holdAgy keeps a message until the session's next hook takes it, and wakes the session when it is idle.
 func (b *Backend) holdAgy(ctx context.Context, s registry.Session, id, content string) (bool, error) {
-	return b.holdAgyDelivery(ctx, s, relay.Delivery{ID: id}, content)
-}
-
-func (b *Backend) holdAgyDelivery(ctx context.Context, s registry.Session, d relay.Delivery, content string) (bool, error) {
-	key, id := s.MeshKey(), d.ID
-	if s.LaunchSession != "" {
-		// Keep the full delivery until a hook or stdin takes it, so a close can still report it dropped.
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		a, ok := b.agentLocked(key)
-		if !ok || !a.open() {
-			return false, os.ErrNotExist
-		}
-		return b.holdAgentLocked(a, d)
-	}
+	key := s.MeshKey()
 	if err := b.store.Hold(key, state.Held{ID: id, Text: content, At: time.Now().UnixNano(), Expires: time.Now().Add(relay.Retention).UnixNano()}); err != nil {
 		return false, err
 	}
@@ -58,7 +44,7 @@ func (b *Backend) holdAgyDelivery(ctx context.Context, s registry.Session, d rel
 		return false, nil
 	}
 	if err != nil || status(current) != contract.PeerStatusIdle {
-		return true, nil
+		return true, nil //nolint:nilerr // The message is stored, so the next hook or wake pass delivers it.
 	}
 	return !b.wakeAgy(ctx, current), nil
 }
@@ -138,14 +124,14 @@ func (b *Backend) wakeHeldAgy(ctx context.Context) {
 		if time.Since(since) < agyWakeRetry {
 			continue
 		}
-		if s, live, e := b.targetSession(ctx, key); e == nil && live && s.Agy && s.LaunchSession == "" {
+		if s, live, e := b.targetSession(ctx, key); e == nil && live && s.Agy {
 			// A hung agy command must not hold up every other session's presence.
 			b.wakes.Go(func() { b.wakeAgy(ctx, s) })
 		}
 	}
 }
 
-// DeliverHeld removes the messages only after write succeeds, so a crash repeats a message instead of losing it.
+// DeliverHeld removes the messages, or marks those of a launched agent as taken, only after write succeeds, so a crash repeats a message instead of losing it.
 func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) error {
 	if b.store == nil || !b.eligible(s) {
 		return os.ErrNotExist
@@ -158,9 +144,6 @@ func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) er
 			return nil
 		}
 		s = a.Session
-	} else if s.LaunchSession != "" {
-		b.mu.Unlock()
-		return nil
 	}
 	key := s.MeshKey()
 	taken := b.delivering[key]

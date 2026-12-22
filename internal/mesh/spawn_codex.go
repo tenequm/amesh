@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/tenequm/amesh/internal/codex"
-
 	"github.com/tenequm/amesh/internal/registry"
 	"github.com/tenequm/amesh/internal/relay"
 )
@@ -23,9 +22,6 @@ const (
 )
 
 var errNoHome = fmt.Errorf("%w: its Codex home is not configured", codex.ErrFinal)
-
-// errWaiting holds messages until Codex settles the last turn.
-var errWaiting = errors.New("waiting for a Codex turn")
 
 // A refusedThread takes no messages, although its finished turns were handled.
 type refusedThread struct{ error }
