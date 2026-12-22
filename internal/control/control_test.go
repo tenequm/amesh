@@ -450,6 +450,7 @@ func TestPipeAnswersRequestsLostWithDaemon(t *testing.T) {
 	out := bufio.NewReader(output)
 	for _, line := range []string{
 		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":"a\/b","method":"tools/list"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`,
 		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`,
 		`{"jsonrpc":"2.0","id":7,"result":{}}`,
@@ -462,12 +463,14 @@ func TestPipeAnswersRequestsLostWithDaemon(t *testing.T) {
 			t.Fatal(got, readErr)
 		}
 	}
-	const answer = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
-	if _, err = io.WriteString(conn, answer+`{"jsonrpc":"2.0","id":"thr`); err != nil {
+	answers := []string{`{"jsonrpc":"2.0","id":1,"result":{}}` + "\n", `{"jsonrpc":"2.0","id":"a/b","result":{}}` + "\n"}
+	if _, err = io.WriteString(conn, strings.Join(answers, "")+`{"jsonrpc":"2.0","id":"thr`); err != nil {
 		t.Fatal(err)
 	}
-	if got, readErr := out.ReadString('\n'); readErr != nil || got != answer {
-		t.Fatal(got, readErr)
+	for _, answer := range answers {
+		if got, readErr := out.ReadString('\n'); readErr != nil || got != answer {
+			t.Fatal(got, readErr)
+		}
 	}
 	_ = conn.Close()
 	var lost struct {

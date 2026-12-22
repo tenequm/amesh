@@ -148,10 +148,11 @@ func readInput(ctx context.Context, in io.Reader, requests <-chan struct{}, bloc
 	}
 }
 
-// openRequests holds the ids of requests sent to a daemon that has not answered them.
+// openRequests holds requests that the daemon has not answered. It maps the decoded id, because the
+// daemon may encode an id differently in its answer, to the id as the client wrote it.
 type openRequests struct {
 	mu  sync.Mutex
-	ids map[string]struct{}
+	ids map[any]json.RawMessage
 }
 
 type rpcFrame struct {
@@ -160,6 +161,16 @@ type rpcFrame struct {
 	Params struct {
 		RequestID json.RawMessage `json:"requestId"`
 	} `json:"params"`
+}
+
+func requestID(raw json.RawMessage) any {
+	var id any
+	_ = json.Unmarshal(raw, &id)
+	switch id.(type) {
+	case string, float64:
+		return id
+	}
+	return nil
 }
 
 func (o *openRequests) sent(line []byte) {
@@ -171,12 +182,16 @@ func (o *openRequests) sent(line []byte) {
 	defer o.mu.Unlock()
 	switch {
 	case f.Method == "notifications/cancelled":
-		delete(o.ids, string(f.Params.RequestID))
-	case f.Method != "" && len(f.ID) != 0:
-		if o.ids == nil {
-			o.ids = map[string]struct{}{}
+		delete(o.ids, requestID(f.Params.RequestID))
+	case f.Method != "":
+		id := requestID(f.ID)
+		if id == nil {
+			return
 		}
-		o.ids[string(f.ID)] = struct{}{}
+		if o.ids == nil {
+			o.ids = map[any]json.RawMessage{}
+		}
+		o.ids[id] = f.ID
 	}
 }
 
@@ -187,7 +202,7 @@ func (o *openRequests) received(line []byte) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	delete(o.ids, string(f.ID))
+	delete(o.ids, requestID(f.ID))
 }
 
 // fail answers every open request with an error, because the next daemon connection knows nothing of them.
@@ -195,8 +210,8 @@ func (o *openRequests) fail(ctx context.Context, out io.Writer) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	var answers bytes.Buffer
-	for id := range o.ids {
-		fmt.Fprintf(&answers, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":%q}}`+"\n", id, lostRequest)
+	for _, id := range o.ids {
+		fmt.Fprintf(&answers, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%q}}`+"\n", id, lostRequest)
 	}
 	clear(o.ids)
 	if answers.Len() == 0 {
@@ -212,7 +227,7 @@ func (o *openRequests) fail(ctx context.Context, out io.Writer) error {
 	}
 }
 
-const lostRequest = "The connection to the amesh daemon was lost before it answered. The request may still have taken effect: check with list_peers before you repeat it."
+const lostRequest = "The connection to the amesh daemon was lost before it answered. The request may still have taken effect, so do not assume that it failed."
 
 func Pipe(ctx context.Context, socket string, args []string, in io.Reader, out io.Writer) error {
 	conn, err := initialDial(ctx, func(ctx context.Context) (*bufferedConn, error) { return dialPipe(ctx, socket, args, false) })
