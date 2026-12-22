@@ -418,6 +418,93 @@ func TestPipeRetriesInitialNotInSession(t *testing.T) {
 	}
 }
 
+func TestPipeAnswersRequestsLostWithDaemon(t *testing.T) {
+	t.Chdir(t.TempDir())
+	const socket = "lost.sock"
+	ln, err := listen(t.Context(), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	accept := func() (net.Conn, *bufio.Reader) {
+		t.Helper()
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			t.Fatal(acceptErr)
+		}
+		in := bufio.NewReader(conn)
+		if _, acceptErr = http.ReadRequest(in); acceptErr != nil {
+			t.Fatal(acceptErr)
+		}
+		if _, acceptErr = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\n"); acceptErr != nil {
+			t.Fatal(acceptErr)
+		}
+		return conn, in
+	}
+	stdin, input := io.Pipe()
+	output, stdout := io.Pipe()
+	defer output.Close()
+	done := make(chan error, 1)
+	go func() { done <- Pipe(t.Context(), socket, nil, stdin, stdout) }()
+	conn, in := accept()
+	out := bufio.NewReader(output)
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call"}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}`,
+		`{"jsonrpc":"2.0","id":7,"result":{}}`,
+		`{"jsonrpc":"2.0","id":"three","method":"tools/call"}`,
+	} {
+		if _, err = io.WriteString(input, line+"\n"); err != nil {
+			t.Fatal(err)
+		}
+		if got, readErr := in.ReadString('\n'); readErr != nil || got != line+"\n" {
+			t.Fatal(got, readErr)
+		}
+	}
+	const answer = `{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"
+	if _, err = io.WriteString(conn, answer+`{"jsonrpc":"2.0","id":"thr`); err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := out.ReadString('\n'); readErr != nil || got != answer {
+		t.Fatal(got, readErr)
+	}
+	_ = conn.Close()
+	var lost struct {
+		ID    string `json:"id"`
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if line, readErr := out.ReadBytes('\n'); readErr != nil || json.Unmarshal(line, &lost) != nil || lost.ID != "three" || lost.Error.Message != lostRequest {
+		t.Fatal(string(line), readErr)
+	}
+	conn, in = accept()
+	defer conn.Close()
+	const next = `{"jsonrpc":"2.0","id":4,"method":"tools/call"}` + "\n"
+	if _, err = io.WriteString(input, next); err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := in.ReadString('\n'); readErr != nil || got != next {
+		t.Fatal(got, readErr)
+	}
+	const last = `{"jsonrpc":"2.0","id":4,"result":{}}` + "\n"
+	if _, err = io.WriteString(conn, last); err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := out.ReadString('\n'); readErr != nil || got != last {
+		t.Fatal(got, readErr)
+	}
+	_ = input.Close()
+	if _, err = in.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected stdin EOF, got %v", err)
+	}
+	_ = conn.Close()
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPipeCancelWithBlockedStdout(t *testing.T) {
 	t.Chdir(t.TempDir())
 	const socket = "pipe.sock"
@@ -443,7 +530,7 @@ func TestPipeCancelWithBlockedStdout(t *testing.T) {
 	if _, err := http.ReadRequest(in); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\nok"); err != nil {
+	if _, err := io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mcp-stdio\r\n\r\nok\n"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reader.Read(make([]byte, 1)); err != nil {
@@ -484,7 +571,7 @@ func TestPipeStopsOnOutputError(t *testing.T) {
 			reader.CloseWithError(fmt.Errorf("stdout: %w", tc.err))
 			go func() { _, _ = io.WriteString(daemon, "response\n") }()
 			needInput := true
-			stop, err := forward(t.Context(), &bufferedConn{conn, bufio.NewReader(conn)}, nil, nil, stdout, &needInput)
+			stop, err := forward(t.Context(), &bufferedConn{conn, bufio.NewReader(conn)}, nil, nil, stdout, &needInput, new(openRequests))
 			if !stop || !errors.Is(err, tc.want) {
 				t.Fatalf("forward returned stop=%t err=%v, want stop=true err=%v", stop, err, tc.want)
 			}
@@ -979,7 +1066,7 @@ func TestPipeReportsLostFinalInput(t *testing.T) {
 	blocks := make(chan inputBlock, 1)
 	blocks <- inputBlock{data: []byte("last request\n"), err: io.EOF}
 	needInput := false
-	stop, err := forward(t.Context(), &bufferedConn{conn, bufio.NewReader(conn)}, nil, blocks, io.Discard, &needInput)
+	stop, err := forward(t.Context(), &bufferedConn{conn, bufio.NewReader(conn)}, nil, blocks, io.Discard, &needInput, new(openRequests))
 	if !stop || !errors.Is(err, syscall.EPIPE) {
 		t.Fatalf("forward returned stop=%t err=%v, want stop=true err=EPIPE", stop, err)
 	}
