@@ -257,14 +257,17 @@ func TestAgyWakeFailureKeepsMessage(t *testing.T) {
 			*r = testRegistry{sender, s}
 			connect(t, b, sender)
 			connect(t, b, s)
-			if err := sendAgyWake(t.Context(), s); err == nil || strings.Contains(err.Error(), "secret") {
+			if err := b.store.Hold(s.MeshKey(), state.Held{ID: "first", At: 1, Expires: time.Now().Add(time.Hour).UnixNano()}); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.sendAgyWake(t.Context(), s); err == nil || strings.Contains(err.Error(), "secret") {
 				t.Fatal("wake error", err)
 			}
 			res, err := b.SendMessage(t.Context(), sender, mcpserver.SendArgs{To: "worker@demo", Message: "hello"})
 			if err != nil || !res.Accepted || !strings.HasPrefix(value(res.Note), "Queued") {
 				t.Fatal(res, err)
 			}
-			if texts, e := deliver(b, s); e != nil || len(texts) != 1 {
+			if texts, e := deliver(b, s); e != nil || len(texts) != 2 {
 				t.Fatal(texts, e)
 			}
 		})
@@ -472,5 +475,53 @@ func TestAgyHeldMessageOfEndedSession(t *testing.T) {
 	wakePass(t, b)
 	if len(b.store.HeldSince()) != 0 {
 		t.Fatal("an expired message stays in the state file")
+	}
+}
+
+func TestAgyWakeAfterDeliveryIsSkipped(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	localOnly(b)
+	s, log := agySession(t, agyAccepted)
+	*r = testRegistry{s}
+	connect(t, b, s)
+	if err := b.sendAgyWake(t.Context(), s); err != nil || wakes(t, log) != 0 {
+		t.Fatal("woke a session with nothing to deliver", err)
+	}
+}
+
+func TestAgyDeliveryWhileStateCannotBeSaved(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	localOnly(b)
+	s, log := agySession(t, agyAccepted)
+	*r = testRegistry{s}
+	connect(t, b, s)
+	now := time.Now()
+	for id, expires := range map[string]time.Time{"waiting": now.Add(time.Hour), "expired": now.Add(-time.Second)} {
+		if err := b.store.Hold(s.MeshKey(), state.Held{ID: id, Text: id, At: now.Add(-time.Hour).UnixNano(), Expires: expires.UnixNano()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(b.cfg.StateDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(b.cfg.StateDir, 0o700) })
+	if texts, err := deliver(b, s); err == nil || len(texts) != 1 {
+		t.Fatal("the message must arrive and the failure be reported", texts, err)
+	}
+	if texts, err := deliver(b, s); err != nil || len(texts) != 0 {
+		t.Fatal("delivered again", texts, err)
+	}
+	if ids, err := b.store.ExpireHeld(); err == nil || len(ids) != 1 {
+		t.Fatal(ids, err)
+	}
+	if ids, err := b.store.ExpireHeld(); err != nil || len(ids) != 0 {
+		t.Fatal("expired again", ids, err)
+	}
+	wakePass(t, b)
+	if wakes(t, log) != 0 {
+		t.Fatal("woke a session with nothing to deliver")
 	}
 }

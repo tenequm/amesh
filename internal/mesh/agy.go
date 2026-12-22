@@ -66,7 +66,7 @@ func (b *Backend) wakeAgy(ctx context.Context, s registry.Session) bool {
 	now := time.Now()
 	b.agyWakes[key] = agyWake{at: now}
 	b.mu.Unlock()
-	err := sendAgyWake(ctx, s)
+	err := b.sendAgyWake(ctx, s)
 	if err != nil && ctx.Err() == nil {
 		slog.Warn("agy session not woken; its next turn delivers the message", "session", key, "error", err)
 		b.mu.Lock()
@@ -76,12 +76,16 @@ func (b *Backend) wakeAgy(ctx context.Context, s registry.Session) bool {
 	return err == nil
 }
 
-func sendAgyWake(ctx context.Context, s registry.Session) error {
+func (b *Backend) sendAgyWake(ctx context.Context, s registry.Session) error {
 	ctx, cancel := context.WithTimeout(ctx, agyWakeTimeout)
 	defer cancel()
 	address, token, err := registry.AgyServer(ctx, s)
 	if err != nil {
 		return err
+	}
+	if len(b.store.Held(s.MeshKey())) == 0 {
+		// A hook took the messages during the lookup, so a wake would only cost an empty turn.
+		return nil
 	}
 	cmd := exec.CommandContext(ctx, s.AgyExe, "agentapi", "send-message", "--title=amesh", s.SessionID, agyWakeText) // #nosec G204 -- the executable of the session's own process and a parsed UUID.
 	cmd.Env = append(cmd.Environ(), "ANTIGRAVITY_LS_ADDRESS="+address, "ANTIGRAVITY_CSRF_TOKEN="+token)

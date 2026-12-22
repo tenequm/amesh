@@ -82,7 +82,11 @@ func TestAgyPipeAndHooks(t *testing.T) {
 	const child, id = "AMESH_TEST_AGY_DIR", "0b0f3c2d-1e9a-4c8b-a7d6-5e4f3a2b1c0d"
 	hook := func(ctx context.Context, socket, dir, event, root, reason string) string {
 		var out bytes.Buffer
-		input := fmt.Sprintf(`{"hookEventName":%q,"conversationId":%q,"rootConversationId":%q,"artifactDirectoryPath":%q,"cwd":%q,"terminationReason":%q}`, event, id, root, filepath.Join(dir, "brain", id), dir, reason)
+		execution := 0
+		if reason == "limit" {
+			reason, execution = "NO_TOOL_CALL", maxAgyContinuations
+		}
+		input := fmt.Sprintf(`{"hookEventName":%q,"conversationId":%q,"rootConversationId":%q,"artifactDirectoryPath":%q,"cwd":%q,"terminationReason":%q,"executionNum":%d}`, event, id, root, filepath.Join(dir, "brain", id), dir, reason, execution)
 		Hook(ctx, socket, strings.NewReader(input), &out)
 		return strings.TrimSpace(out.String())
 	}
@@ -105,6 +109,7 @@ func TestAgyPipeAndHooks(t *testing.T) {
 			{"PreInvocation", "another-root", "", `{}`},
 			{"PreInvocation", id, "", `{"injectSteps":[{"systemMessage":{"systemMessage":"first"}}]}`},
 			{"Stop", id, "USER_CANCELED", `{}`},
+			{"Stop", id, "limit", `{}`},
 			{"Stop", id, "NO_TOOL_CALL", `{"decision":"continue","reason":"second"}`},
 			{"Stop", id, "NO_TOOL_CALL", `{}`},
 			{"SessionStart", id, "", `{}`},

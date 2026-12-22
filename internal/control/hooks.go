@@ -31,6 +31,9 @@ type hookInput struct {
 
 const maxHookInput = 8 << 20
 
+// agy ignores a continuation after 10 in a row by default, and the message in it would be lost. A held one wakes the session later.
+const maxAgyContinuations = 8
+
 const denySubagent = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"peer messaging is for the main session only, not subagents"}}`
 
 func (d *daemon) hook(w http.ResponseWriter, r *http.Request) {
@@ -54,6 +57,7 @@ type agyHookInput struct {
 	Artifacts    string `json:"artifactDirectoryPath"`
 	CWD          string `json:"cwd"`
 	Termination  string `json:"terminationReason"`
+	Execution    int    `json:"executionNum"`
 }
 
 type (
@@ -81,7 +85,7 @@ func (d *daemon) agyHook(w http.ResponseWriter, r *http.Request, s registry.Sess
 	}
 	stop := h.Event == "Stop"
 	// A turn the user interrupted, or one that failed, must not be continued.
-	ended := stop && h.Termination != "NO_TOOL_CALL"
+	ended := stop && (h.Termination != "NO_TOOL_CALL" || h.Execution >= maxAgyContinuations)
 	status := contract.PeerStatusBusy
 	if ended {
 		status = contract.PeerStatusIdle

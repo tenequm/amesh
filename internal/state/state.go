@@ -471,10 +471,10 @@ func (s *Store) Hold(key string, m Held) error {
 	if len(list) >= maxHeld {
 		return errors.New("too many messages are waiting for the session")
 	}
-	return s.setHeld(key, append(slices.Clone(list), m))
+	return s.persist(s.withHeld(key, append(slices.Clone(list), m)))
 }
 
-func (s *Store) setHeld(key string, list []Held) error {
+func (s *Store) withHeld(key string, list []Held) snapshot {
 	next := s.data
 	next.Held = make(map[string][]Held, len(s.data.Held)+1)
 	maps.Copy(next.Held, s.data.Held)
@@ -482,7 +482,7 @@ func (s *Store) setHeld(key string, list []Held) error {
 	if len(list) == 0 {
 		delete(next.Held, key)
 	}
-	return s.persist(next)
+	return next
 }
 
 func (s *Store) Held(key string) []Held {
@@ -490,6 +490,14 @@ func (s *Store) Held(key string) []Held {
 	defer s.mu.Unlock()
 	now := time.Now().UnixNano()
 	return slices.DeleteFunc(slices.Clone(s.data.Held[key]), func(h Held) bool { return h.Expires <= now })
+}
+
+// removeHeld keeps the removal in memory when it cannot be saved. Otherwise a full disk would deliver a message,
+// and wake its session, again and again.
+func (s *Store) removeHeld(next snapshot) error {
+	err := s.persist(next)
+	s.data.Held = next.Held
+	return err
 }
 
 // DropHeld reports whether any of the messages was still held.
@@ -504,7 +512,7 @@ func (s *Store) DropHeld(key string, ids ...string) (bool, error) {
 	if len(rest) == len(list) {
 		return false, nil
 	}
-	return true, s.setHeld(key, rest)
+	return true, s.removeHeld(s.withHeld(key, rest))
 }
 
 // ExpireHeld removes and returns the IDs of messages that waited too long.
@@ -531,7 +539,7 @@ func (s *Store) ExpireHeld() ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	return ids, s.persist(next)
+	return ids, s.removeHeld(next)
 }
 
 // HeldSince returns when the oldest message of each session arrived.
