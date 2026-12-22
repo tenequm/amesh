@@ -99,10 +99,19 @@ func (r *Registry) lockDirs() map[string]string {
 	return dirs
 }
 
+type openConversation struct{ id, dataDir string }
+
 type openFiles struct {
-	agy   []AgyConversation // Artifacts holds the data directory of each open conversation database.
-	locks threadLocks
-	cwd   string
+	agy []openConversation
+	// presence holds the conversations that agy marks as open in its terminal.
+	presence []string
+	locks    threadLocks
+	cwd      string
+}
+
+func canonicalUUID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && u.String() == id
 }
 
 func heldLock(path string) bool {
@@ -119,7 +128,9 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 	files := openFiles{locks: make(threadLocks)}
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	raw, err := exec.CommandContext(ctx, lsofCommand, "-nP", "-a", "-p", strconv.Itoa(pid), "-F0fn").Output() // #nosec G204 -- pid comes from kernel peer credentials.
+	cmd := exec.CommandContext(ctx, lsofCommand, "-nP", "-a", "-p", strconv.Itoa(pid), "-F0fn") // #nosec G204 -- pid comes from kernel peer credentials.
+	cmd.WaitDelay = time.Second
+	raw, err := cmd.Output()
 	if err != nil {
 		return files, err
 	}
@@ -137,19 +148,21 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 		if fd == "cwd" {
 			files.cwd = p
 		}
-		if id, found := strings.CutSuffix(filepath.Base(p), ".db"); found && filepath.Base(filepath.Dir(p)) == "conversations" {
-			open := AgyConversation{ID: id, Artifacts: filepath.Dir(filepath.Dir(p))}
-			if u, e := uuid.Parse(id); e == nil && u.String() == id && !slices.Contains(files.agy, open) {
+		dir := filepath.Dir(p)
+		if id, found := strings.CutSuffix(filepath.Base(p), ".db"); found && filepath.Base(dir) == "conversations" && canonicalUUID(id) {
+			if open := (openConversation{id, filepath.Dir(dir)}); !slices.Contains(files.agy, open) {
 				files.agy = append(files.agy, open)
 			}
 		}
-		home, ok := dirs[filepath.Dir(p)]
+		if id, found := strings.CutSuffix(filepath.Base(p), ".lock"); found && filepath.Base(dir) == "presence" {
+			files.presence = append(files.presence, id)
+		}
+		home, ok := dirs[dir]
 		if !ok {
 			continue
 		}
 		id, ok := strings.CutSuffix(filepath.Base(p), ".lock")
-		u, err := uuid.Parse(id)
-		if ok && err == nil && u.String() == id && heldLock(p) {
+		if ok && canonicalUUID(id) && heldLock(p) {
 			files.locks[threadLock{home, id}] = true
 		}
 	}

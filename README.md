@@ -92,17 +92,19 @@ Add two hooks to `~/.gemini/config/hooks.json`:
 ```json
 {
   "amesh": {
-    "PreInvocation": [{"type": "command", "command": "amesh hook", "timeout": 10}],
-    "Stop": [{"type": "command", "command": "amesh hook", "timeout": 10}]
+    "PreInvocation": [{"type": "command", "command": "amesh hook", "timeout": 15}],
+    "Stop": [{"type": "command", "command": "amesh hook", "timeout": 15}]
   }
 }
 ```
 
-agy 1.5.22 or later is needed, and the daemon needs `lsof`. A session joins the mesh at its first prompt, when the hook names its conversation. Subagents cannot use the tools and get no messages.
+agy 1.5.22 or later is needed, and the daemon needs `lsof`. A session joins the mesh at its first prompt, when the hook names its conversation. Subagents cannot use the tools and get no messages. Have agy start `amesh mcp` directly, not through a wrapper that stays running.
 
-The daemon keeps a message until the receiving session's next hook takes it: `PreInvocation` adds it before the next model call, and `Stop` continues a turn that was about to end. To start a turn in an idle session, the daemon runs `agy agentapi send-message` with a fixed notice against the server inside that session's own process. It reads that server's port and token from agy's owner-only `daemon/cli_<port>.json` for each wake and never stores or logs the token. Google documents the hooks, but calls `agentapi` internal to the CLI. If that command stops working, the daemon logs `agy session not woken` and the message waits up to 25 hours for the session's next turn.
+An agy process takes part with one conversation at a time, the one whose turn ran last. When an editor keeps several threads in one `agy acp` process, a thread leaves the mesh while another one works.
 
-In a T3 Code thread, agy runs without your hooks, so amesh always uses `t3 thread send` and a busy thread gets the message as its next turn. The rules for idle threads and human turns are those of [T3 Code threads](#t3-code-threads).
+The daemon keeps a message until the receiving session's next hook takes it: `PreInvocation` adds it before the next model call, and `Stop` continues a turn that was about to end. To start a turn in an idle session, the daemon runs `agy agentapi send-message` with a fixed notice against the server inside that session's own process. It reads that server's port and token from agy's owner-only `daemon/cli_<port>.json` for each wake and never stores or logs the token. Google documents the hooks, but calls `agentapi` internal to the CLI. If that command stops working, the daemon logs `agy session not woken` and the message waits up to 25 hours for the session's next turn. The daemon also logs a message that expires. A session whose terminal has moved to another conversation is not woken.
+
+In a T3 Code thread, agy runs without your hooks, so amesh always uses `t3 thread send` and a busy thread gets the message as its next turn. The rules for idle threads and human turns are those of [T3 Code threads](#t3-code-threads). If the thread asks its user a question between amesh's check and the send, T3 Code takes the message as the answer.
 
 Only a prompt typed in the agy terminal or in T3 Code counts as a human turn, because another program writes the prompts of `agy acp` and `agy -p`. An editor that runs `agy acp` therefore does not reset the hop limit. Conversations in agy's shared server (`agy server`, `agy agentview` and the Remote Control daemon) are not supported.
 

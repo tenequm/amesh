@@ -22,7 +22,6 @@ func process(pid int) (int, string, error) {
 	return parent, fields[19], err
 }
 
-// command returns the executable and arguments of pid.
 func command(pid int) (string, []string, error) {
 	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
 	if err != nil {

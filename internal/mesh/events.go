@@ -225,7 +225,7 @@ func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg 
 		return errors.New("message endpoint has no bound relay")
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, ReplyAddress: msg.Endpoint.Peer, ReplyTo: msg.Endpoint.ID, ID: msg.ID, Session: key, Log: conn.Log, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond, Message: envelope.Message{From: ep.from, FromSession: msg.Endpoint.ID, FromName: msg.Endpoint.Name, FromMode: value(msg.FromMode), HopChain: msg.HopChain, Body: msg.Text}}
-	if s.Threaded() || idleT3(s) {
+	if s.Threaded() || viaT3(s) {
 		if s.Codex {
 			b.linkReply(d, key, "", true)
 		}

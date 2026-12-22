@@ -24,16 +24,12 @@ func process(pid int) (int, string, error) {
 
 func darwinStart(seconds int64) string { return time.Unix(seconds, 0).UTC().Format(time.ANSIC) }
 
-// command returns the executable and arguments of pid. The kernel's buffer also holds the environment, which is not parsed.
+// The kernel's buffer also holds the environment, which is not parsed.
 func command(pid int) (string, []string, error) {
 	raw, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil {
 		return "", nil, err
 	}
-	return parseCommand(raw)
-}
-
-func parseCommand(raw []byte) (string, []string, error) {
 	if len(raw) < 4 {
 		return "", nil, errors.New("short process arguments")
 	}

@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -175,6 +176,9 @@ func TestClaudeStartedByAgyIsAwaited(t *testing.T) {
 	began := time.Now()
 	if s, e := d.resolvePipe(t.Context(), shell.Process.Pid); e != nil || !s.Agy || time.Since(began) >= pipeAdmissionWait {
 		t.Fatal("a direct child of agy needs no wait", s, e)
+	}
+	if _, e := d.resolvePipe(t.Context(), pipe); !errors.Is(e, errAgyPending) {
+		t.Fatal("agy answered for a process it did not start", e)
 	}
 	start, err := registry.ProcessStart(shell.Process.Pid)
 	if err == nil {

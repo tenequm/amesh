@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,13 +15,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/tenequm/amesh/internal/contract"
 )
 
 const (
 	AgyEntrypoint = "agy"
 	// T3 Code always starts agy with this data directory name, so it separates its threads from other agy children that inherit their environment.
 	agyT3DataDir = "antigravity-acp"
+	// A pipe waits for its process's directory, so a failed probe is retried within the pipe's admission wait.
+	agyProbeRetry = time.Second
 )
 
 var (
@@ -34,9 +37,8 @@ type AgyConversation struct{ ID, Root, Artifacts, CWD string }
 
 // dataDir returns the directory that holds the conversation as brain/<id>.
 func (c AgyConversation) dataDir() (string, error) {
-	id, err := uuid.Parse(c.ID)
 	brain := filepath.Dir(c.Artifacts)
-	if err != nil || id.String() != c.ID || c.Root == "" || !filepath.IsAbs(c.Artifacts) || filepath.Base(c.Artifacts) != c.ID || filepath.Base(brain) != "brain" {
+	if !canonicalUUID(c.ID) || c.Root == "" || !filepath.IsAbs(c.Artifacts) || filepath.Base(c.Artifacts) != c.ID || filepath.Base(brain) != "brain" {
 		return "", errAgyLayout
 	}
 	if c.Root != c.ID {
@@ -49,14 +51,16 @@ type agyProcess struct {
 	exe, cwd, id, dataDir string
 	t3, headless          bool
 	hookStatus            string
-	opened, probed        time.Time
+	opened, nextProbe     time.Time
+	probeFailed           bool
 	offset                int64
 	rowStatus, human      string
 }
 
-func isAgy(exe string) bool {
+// isAgy also accepts the name that T3 Code and the ACP registry give their own copy, which only runs as an ACP server.
+func isAgy(exe string, args []string) bool {
 	name := filepath.Base(exe)
-	return filepath.IsAbs(exe) && (name == "agy" || name == "antigravity")
+	return filepath.IsAbs(exe) && (name == "agy" || name == "antigravity" && slices.Contains(args, "acp"))
 }
 
 // agyFlags reads how agy was started: by T3 Code for a thread, or by a program that writes its prompts.
@@ -73,41 +77,58 @@ func agyFlags(args []string) (bool, bool) {
 }
 
 // agyAt returns the agy process with this identity, or nil when the pid runs something else. The caller holds agyMu.
-func (r *Registry) agyAt(ctx context.Context, key Key) *agyProcess {
+func (r *Registry) agyAt(key Key) *agyProcess {
 	p := r.agy[key]
 	if p == nil {
 		exe, args, err := r.command(key.PID)
-		if err != nil || !isAgy(exe) {
+		if err != nil || !isAgy(exe, args) {
 			return nil
 		}
 		p = &agyProcess{exe: exe, opened: time.Now().Truncate(time.Second)}
 		p.t3, p.headless = agyFlags(args)
 		r.agy[key] = p
 	}
-	// Only T3 Code threads run without the hooks that name the conversation, so their open database names it.
-	if (p.cwd == "" || p.t3 && p.id == "") && time.Since(p.probed) >= codexRecheck {
-		p.probed = time.Now()
-		files, err := processFiles(ctx, key.PID, nil)
-		if err != nil {
-			// A pipe is refused until the directory is known, so a failed probe must not use up the client's retries.
-			p.probed = p.probed.Add(probeTimeout - codexRecheck)
-		} else {
-			if p.cwd == "" {
-				p.cwd = files.cwd
-			}
-			if p.t3 && p.id == "" && len(files.agy) == 1 {
-				p.id, p.dataDir = files.agy[0].ID, files.agy[0].Artifacts
-			}
-		}
-	}
 	return p
+}
+
+// probeAgy looks up what only the process's open files show. It runs without agyMu, which every session's lookup takes.
+func (r *Registry) probeAgy(ctx context.Context, key Key) {
+	r.agyMu.Lock()
+	p := r.agyAt(key)
+	// Only T3 Code threads run without the hooks that name the conversation, so their open database names it.
+	due := p != nil && (p.cwd == "" || p.t3 && p.id == "") && !time.Now().Before(p.nextProbe)
+	if due {
+		p.nextProbe = time.Now().Add(codexRecheck)
+	}
+	r.agyMu.Unlock()
+	if !due {
+		return
+	}
+	files, err := processFiles(ctx, key.PID, nil)
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if err != nil {
+		p.nextProbe = time.Now().Add(agyProbeRetry)
+		if !p.probeFailed && ctx.Err() == nil {
+			slog.Warn("open files of an agy process not read", "tool", lsofCommand, "pid", key.PID, "error", err)
+		}
+		p.probeFailed = true
+		return
+	}
+	if p.cwd == "" {
+		p.cwd = files.cwd
+	}
+	if p.t3 && p.id == "" && len(files.agy) == 1 {
+		p.id, p.dataDir = files.agy[0].id, files.agy[0].dataDir
+	}
 }
 
 // agySession returns an agy process as a session. SessionID stays empty until agy names its conversation.
 func (r *Registry) agySession(ctx context.Context, key Key) (Session, bool) {
+	r.probeAgy(ctx, key)
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	p := r.agyAt(ctx, key)
+	p := r.agyAt(key)
 	if p == nil {
 		return Session{}, false
 	}
@@ -128,7 +149,7 @@ func (p *agyProcess) session(key Key) Session {
 	}
 	s.Name = agyTitle(p.dataDir, p.id)
 	if s.Name == "" {
-		s.Name = filepath.Base(s.CWD) + "-" + p.id[max(0, len(p.id)-8):]
+		s.Name = strings.TrimSuffix(filepath.Base(s.CWD)+"-"+p.id[max(0, len(p.id)-8):], "-")
 	}
 	return s
 }
@@ -164,7 +185,7 @@ func (p *agyProcess) adopt(id, dataDir string) {
 }
 
 // AgyHook records the conversation whose turn runs in the agy process.
-func (r *Registry) AgyHook(ctx context.Context, key Key, c AgyConversation, status string) (Session, error) {
+func (r *Registry) AgyHook(key Key, c AgyConversation, status contract.PeerStatus) (Session, error) {
 	dataDir, err := c.dataDir()
 	if err != nil {
 		return Session{}, err
@@ -174,27 +195,36 @@ func (r *Registry) AgyHook(ctx context.Context, key Key, c AgyConversation, stat
 	}
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	p := r.agyAt(ctx, key)
+	p := r.agyAt(key)
 	if p == nil {
 		return Session{}, os.ErrNotExist
 	}
 	p.adopt(c.ID, dataDir)
-	p.hookStatus = status
+	p.hookStatus = string(status)
 	if filepath.IsAbs(c.CWD) {
 		p.cwd = c.CWD
 	}
 	return p.session(key), nil
 }
 
+// SetAgyStatus changes the status unless a newer hook named another conversation.
+func (r *Registry) SetAgyStatus(key Key, id string, status contract.PeerStatus) {
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if p := r.agy[key]; p != nil && p.id == id {
+		p.hookStatus = string(status)
+	}
+}
+
 // AgyCall checks the conversation of a tool call. A T3 Code thread has no hooks, so there the call also names it.
-func (r *Registry) AgyCall(ctx context.Context, key Key, c AgyConversation) (Session, error) {
+func (r *Registry) AgyCall(key Key, c AgyConversation) (Session, error) {
 	dataDir, err := c.dataDir()
 	if err != nil {
 		return Session{}, err
 	}
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	p := r.agyAt(ctx, key)
+	p := r.agyAt(key)
 	switch {
 	case p == nil:
 		err = os.ErrNotExist
@@ -214,13 +244,13 @@ func (r *Registry) AgyCall(ctx context.Context, key Key, c AgyConversation) (Ses
 }
 
 // AdoptAgy restores a conversation that a previous daemon learned from the hooks of a process that still runs.
-func (r *Registry) AdoptAgy(ctx context.Context, key Key, id, dataDir, cwd string) {
+func (r *Registry) AdoptAgy(key Key, id, dataDir, cwd string) {
 	if _, start, err := r.lookup(key.PID); err != nil || start != key.ProcStart {
 		return
 	}
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	if p := r.agyAt(ctx, key); p != nil {
+	if p := r.agyAt(key); p != nil {
 		p.adopt(id, dataDir)
 		p.cwd = cwd
 	}
@@ -251,6 +281,8 @@ type agyServer struct {
 	PID   int    `json:"pid"`
 	Port  int    `json:"httpPort"`
 	Token string `json:"csrfToken"`
+
+	written time.Time
 }
 
 func readAgyServer(root *os.Root, name string) (agyServer, error) {
@@ -270,6 +302,7 @@ func readAgyServer(root *os.Root, name string) (agyServer, error) {
 	if json.Unmarshal(raw, &server) != nil {
 		return agyServer{}, fmt.Errorf("agy server file %s is not valid JSON", name)
 	}
+	server.written = info.ModTime()
 	return server, nil
 }
 
@@ -284,8 +317,16 @@ func agyShared(dataDir string, pid int) bool {
 }
 
 // AgyServer returns the address and token of the server inside the session's own process.
-// Another process would load a second copy of the conversation and run it there, so no other server may be used.
-func AgyServer(s Session) (string, string, error) {
+// Another process would load a second copy of the conversation and run it there, so no other server may be used,
+// and neither may this one once its terminal has opened another conversation.
+func AgyServer(ctx context.Context, s Session) (string, string, error) {
+	files, err := processFiles(ctx, s.PID, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("open files of the agy process: %w", err)
+	}
+	if len(files.presence) > 0 && !slices.Contains(files.presence, s.SessionID) {
+		return "", "", errors.New("the agy terminal has another conversation open")
+	}
 	root, err := os.OpenRoot(filepath.Join(s.AgyData, "daemon"))
 	if err != nil {
 		return "", "", err
@@ -300,19 +341,27 @@ func AgyServer(s Session) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
+	// A crashed process can leave its file behind for a later process with the same pid.
+	var own agyServer
 	for _, name := range names {
 		if !strings.HasPrefix(name, "cli_") || !strings.HasSuffix(name, ".json") {
 			continue
 		}
 		server, e := readAgyServer(root, name)
 		if e == nil && server.PID == s.PID && server.Port > 0 && server.Token != "" {
-			return "localhost:" + strconv.Itoa(server.Port), server.Token, nil
+			if server.written.After(own.written) {
+				own = server
+			}
+			continue
 		}
 		if !errors.Is(e, os.ErrNotExist) {
 			err = errors.Join(err, e)
 		}
 	}
-	return "", "", errors.Join(errors.New("no local server file for this agy process"), err)
+	if own.Token == "" {
+		return "", "", errors.Join(errors.New("no local server file for this agy process"), err)
+	}
+	return "localhost:" + strconv.Itoa(own.Port), own.Token, nil
 }
 
 type agyRow struct {
@@ -373,18 +422,8 @@ func (p *agyProcess) readRow(row agyRow) {
 		return
 	}
 	prompt := strings.TrimPrefix(row.Content, "<USER_REQUEST>\n")
-	if T3SenderNoted(prompt) || strings.HasPrefix(prompt, "<cross-session-message") {
+	if T3SenderNoted(prompt) || !HumanPrompt(prompt) {
 		return
 	}
 	p.human = max(p.human, fmt.Sprintf("%s/%09d", row.Created.UTC().Format(time.RFC3339), row.Step))
-}
-
-const t3SenderNote = "[T3 Code: "
-
-// T3SenderNoted reports T3 Code's note on a prompt that another thread, a scheduled task or its tools sent.
-// T3 Code's ultrathink effort puts "Ultrathink:\n" before the note, and a context handoff puts the history
-// before "\n\nUser message:\n" and the note.
-func T3SenderNoted(prompt string) bool {
-	prompt = strings.TrimPrefix(prompt, "Ultrathink:\n")
-	return strings.HasPrefix(prompt, t3SenderNote) || strings.Contains(prompt, "\n\nUser message:\n"+t3SenderNote)
 }

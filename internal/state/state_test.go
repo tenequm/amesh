@@ -333,14 +333,17 @@ func TestHeldMessages(t *testing.T) {
 	}
 	check(s.Lock())
 	now := time.Now()
-	expired := Held{ID: "expired", At: 1, Expires: 2}
-	check(s.Hold("one", expired))
-	if len(s.HeldSince()) != 0 {
-		t.Fatal("an expired message still waits")
+	check(s.Hold("one", Held{ID: "expired", At: 1, Expires: 2}))
+	if len(s.Held("one")) != 0 {
+		t.Fatal("an expired message is delivered")
+	}
+	if ids, err := s.ExpireHeld(); err != nil || !slices.Equal(ids, []string{"expired"}) || len(s.HeldSince()) != 0 {
+		t.Fatal("an expired message still waits", ids, err)
 	}
 	for i := range maxHeld {
 		check(s.Hold("one", Held{ID: fmt.Sprint(i), Text: "text", At: now.UnixNano() + int64(i), Expires: now.Add(time.Hour).UnixNano()}))
 	}
+	check(s.Hold("one", Held{ID: "0", Text: "again"}))
 	if s.Hold("one", Held{ID: "more", Expires: now.Add(time.Hour).UnixNano()}) == nil {
 		t.Fatal("no limit on waiting messages")
 	}
@@ -349,14 +352,19 @@ func TestHeldMessages(t *testing.T) {
 	if since := s.HeldSince(); len(since) != 1 || !since["one"].Equal(time.Unix(0, now.UnixNano())) {
 		t.Fatal(since)
 	}
-	held, err := s.TakeHeld("one")
-	if err != nil || len(held) != maxHeld || held[0].ID != "0" {
-		t.Fatal(len(held), err)
+	held := s.Held("one")
+	if len(held) != maxHeld || held[0].ID != "0" || held[0].Text != "text" {
+		t.Fatal(len(held))
+	}
+	for _, want := range []bool{true, false} {
+		if dropped, err := s.DropHeld("one", "0", "1"); err != nil || dropped != want {
+			t.Fatal(dropped, err)
+		}
 	}
 	check(s.Close())
 	check(s.Lock())
-	if held, err = s.TakeHeld("one"); err != nil || len(held) != 0 {
-		t.Fatal("a taken message came back", held, err)
+	if held = s.Held("one"); len(held) != maxHeld-2 || held[0].ID != "2" {
+		t.Fatal("a dropped message came back", len(held))
 	}
 	check(s.Close())
 }

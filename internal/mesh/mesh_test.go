@@ -31,7 +31,7 @@ type testRegistry []registry.Session
 
 func (*testRegistry) SelfCheck(context.Context) error { return nil }
 
-func (*testRegistry) AdoptAgy(context.Context, registry.Key, string, string, string) {}
+func (*testRegistry) AdoptAgy(registry.Key, string, string, string) {}
 
 func (r *testRegistry) Snapshot(context.Context) (registry.Listing, error) {
 	return registry.Listing{Sessions: *r}, nil

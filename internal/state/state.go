@@ -457,78 +457,90 @@ func (s *Store) Members() ([]Member, error) {
 
 const maxHeld = 64
 
-// Hold stores a message for a session until TakeHeld or its expiry.
+// Hold stores a message for a session until DropHeld or its expiry. A message that is already held stays once.
 func (s *Store) Hold(key string, m Held) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(""); err != nil {
 		return err
 	}
-	next := s.data
-	next.Held = make(map[string][]Held, len(s.data.Held)+1)
-	now := time.Now().UnixNano()
-	for k, list := range s.data.Held {
-		if live := slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return h.Expires <= now }); len(live) > 0 {
-			next.Held[k] = live
-		}
+	list := s.data.Held[key]
+	if slices.ContainsFunc(list, func(h Held) bool { return h.ID == m.ID }) {
+		return nil
 	}
-	if len(next.Held[key]) >= maxHeld {
+	if len(list) >= maxHeld {
 		return errors.New("too many messages are waiting for the session")
 	}
-	next.Held[key] = append(next.Held[key], m)
+	return s.setHeld(key, append(slices.Clone(list), m))
+}
+
+func (s *Store) setHeld(key string, list []Held) error {
+	next := s.data
+	next.Held = make(map[string][]Held, len(s.data.Held)+1)
+	maps.Copy(next.Held, s.data.Held)
+	next.Held[key] = list
+	if len(list) == 0 {
+		delete(next.Held, key)
+	}
 	return s.persist(next)
 }
 
-// TakeHeld removes and returns the unexpired messages held for a session.
-func (s *Store) TakeHeld(key string) ([]Held, error) {
+func (s *Store) Held(key string) []Held {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UnixNano()
+	return slices.DeleteFunc(slices.Clone(s.data.Held[key]), func(h Held) bool { return h.Expires <= now })
+}
+
+// DropHeld reports whether any of the messages was still held.
+func (s *Store) DropHeld(key string, ids ...string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.check(""); err != nil {
-		return nil, err
+		return false, err
 	}
 	list := s.data.Held[key]
-	if len(list) == 0 {
-		return nil, nil
+	rest := slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return slices.Contains(ids, h.ID) })
+	if len(rest) == len(list) {
+		return false, nil
 	}
-	next := s.data
-	next.Held = maps.Clone(next.Held)
-	delete(next.Held, key)
-	if err := s.persist(next); err != nil {
-		return nil, err
-	}
-	now := time.Now().UnixNano()
-	return slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return h.Expires <= now }), nil
+	return true, s.setHeld(key, rest)
 }
 
-// PutBack returns messages from TakeHeld that did not reach their session.
-func (s *Store) PutBack(key string, held []Held) error {
+// ExpireHeld removes and returns the IDs of messages that waited too long.
+func (s *Store) ExpireHeld() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.check(""); err != nil {
-		return err
-	}
+	var ids []string
 	next := s.data
-	next.Held = maps.Clone(next.Held)
-	if next.Held == nil {
-		next.Held = make(map[string][]Held)
+	next.Held = make(map[string][]Held, len(s.data.Held))
+	now := time.Now().UnixNano()
+	for key, list := range s.data.Held {
+		var live []Held
+		for _, h := range list {
+			if h.Expires <= now {
+				ids = append(ids, h.ID)
+			} else {
+				live = append(live, h)
+			}
+		}
+		if len(live) > 0 {
+			next.Held[key] = live
+		}
 	}
-	next.Held[key] = slices.Concat(held, next.Held[key])
-	return s.persist(next)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return ids, s.persist(next)
 }
 
-// HeldSince returns when the oldest unexpired message of each session arrived.
+// HeldSince returns when the oldest message of each session arrived.
 func (s *Store) HeldSince() map[string]time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make(map[string]time.Time, len(s.data.Held))
-	now := time.Now().UnixNano()
 	for key, list := range s.data.Held {
-		for _, h := range list {
-			if h.Expires > now {
-				out[key] = time.Unix(0, h.At)
-				break
-			}
-		}
+		out[key] = time.Unix(0, list[0].At)
 	}
 	return out
 }

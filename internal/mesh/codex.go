@@ -131,7 +131,7 @@ func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.D
 
 func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
 	render := d.ThreadText
-	if idleT3(s) {
+	if viaT3(s) {
 		render = d.NativeText
 	}
 	content, err := render()
@@ -139,14 +139,14 @@ func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay
 		return false, err
 	}
 	kind := "message"
-	if idleT3(s) || s.Agy {
+	if viaT3(s) || s.Agy {
 		kind = state.ThreadMessage
 	}
 	if d.Notice {
 		kind = "notice"
 	}
 	app := b.threads[s.ConfigDir]
-	if !idleT3(s) && !s.Agy && app == nil {
+	if !viaT3(s) && !s.Agy && app == nil {
 		return false, errors.New("unknown Codex home")
 	}
 	claimed, err := b.store.BeginWrite(d.Log, d.ID, d.Session, time.Now().Add(relay.Retention), kind)
@@ -155,7 +155,7 @@ func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay
 	}
 	var queued bool
 	switch {
-	case idleT3(s):
+	case viaT3(s):
 		err = b.queueT3(ctx, s.T3ThreadID, content)
 		queued = err == nil
 	case s.Agy:

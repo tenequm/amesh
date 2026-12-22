@@ -22,7 +22,6 @@ const t3IdleTTL = 24 * time.Hour
 
 type member struct {
 	idleSince                    time.Time
-	humanTurn                    string
 	session                      registry.Session
 	address                      string
 	pipes                        int
@@ -126,7 +125,7 @@ func (b *Backend) restore(ctx context.Context) error {
 	for _, row := range saved {
 		// A conversation that the process left keeps its row until the hub ends it. Then only the next hook can name the current one.
 		if key := (registry.Key{PID: row.PID, ProcStart: row.ProcStart}); row.Agy.ID != "" && conversations[key] == 1 {
-			b.sessions.AdoptAgy(ctx, key, row.Agy.ID, row.Agy.DataDir, row.Agy.CWD)
+			b.sessions.AdoptAgy(key, row.Agy.ID, row.Agy.DataDir, row.Agy.CWD)
 		}
 	}
 	live, err := b.sessions.Snapshot(ctx)
@@ -214,7 +213,7 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
-	if s.T3ThreadID != "" && !s.Agy && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
+	if s.T3ThreadID != "" && !s.Agy && !m.session.Agy && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
 		// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
 		// Only T3 Code starts agy with a thread's arguments, so there the newest process takes it.
 		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
@@ -267,19 +266,24 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 		b.members[key] = v
 		b.mu.Unlock()
 		if s.Codex && v.pipes == 0 {
-			b.endpointMu.Lock()
-			_, hosted := b.member(key)
-			ep, exists := b.endpoints[key]
-			if !hosted && exists {
-				delete(b.endpoints, key)
-			}
-			b.endpointMu.Unlock()
-			if !hosted && exists {
-				_ = ep.listener.Close()
-			}
+			b.releaseNative(key)
 		}
 		b.changed()
 	})}, nil
+}
+
+// releaseNative closes a thread's native relay unless the thread is hosted again.
+func (b *Backend) releaseNative(key string) {
+	b.endpointMu.Lock()
+	_, hosted := b.member(key)
+	ep, exists := b.endpoints[key]
+	if !hosted && exists {
+		delete(b.endpoints, key)
+	}
+	b.endpointMu.Unlock()
+	if !hosted && exists {
+		_ = ep.listener.Close()
+	}
 }
 
 func (b *Backend) localAddress(s registry.Session) string {
@@ -371,8 +375,7 @@ func (b *Backend) end(ctx context.Context, key string, reason contract.SessionEn
 		return b.persist(key, m)
 	}
 	if err = b.store.DeleteMember(key); err == nil {
-		delete(b.members, key)
-		b.forgetLocalHops(key)
+		b.forgetMember(key, m.session)
 	}
 	return err
 }
@@ -422,7 +425,7 @@ func (b *Backend) reconcile(ctx context.Context) error {
 		}
 		m := obs.member
 		if m.session.Agy && !m.hosted {
-			_ = b.unbind(key)
+			b.releaseNative(key)
 		}
 		changed = changed || obs.heartbeat
 		if local {
@@ -524,8 +527,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 		if err := b.store.DeleteMember(key); err != nil {
 			return nil, err
 		}
-		delete(b.members, key)
-		b.forgetLocalHops(key)
+		b.forgetMember(key, m.session)
 	} else {
 		if m.session.T3ThreadID != "" && m != prior || m.address != prior.address {
 			if err := b.persist(key, m); err != nil {

@@ -486,7 +486,8 @@ paths:
                 localBadRequest: {$ref: '#/components/examples/localBadRequest'}
         '403':
           description: |-
-            The caller is not a Claude Code session, or it is a mesh pipe in an excluded
+            The caller is not a Claude Code, Codex or agy session, or it is an agy lane pipe, a pipe
+            that agy did not start directly, or a mesh pipe in an excluded
             directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`.
             On an initial `not_in_session` refusal, the pipe retries with the original arguments
             for up to 10 seconds from the first dial. On exhaustion or an `excluded` refusal,
@@ -519,7 +520,7 @@ paths:
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
           on that prompt's row, or no `origin.kind` at all from a top-level `t3-code` session (no Claude
-          session among its ancestors),
+          Code or agy session among its ancestors),
           which writes its user's prompts without one, unless the prompt carries T3 Code's
           `[T3 Code: ` sender note for a prompt another thread, a scheduled task or its tools
           sent (at its start, after an `Ultrathink:` line, or after a context handoff's
@@ -1206,7 +1207,8 @@ components:
         accepted (written to the inbox, no negative receipt within acceptWindowMs; for an agent
         target, written into its hub session, A2; for Codex, acknowledged by turn/start or thread/queue/add;
         for an idle hosted T3 thread, queued by a successful t3 thread send with the native
-        user envelope on stdin; final); held (Claude Code holds it for
+        user envelope on stdin; for agy, stored until the session's next hook takes it, for up to 25
+        hours; final); held (Claude Code holds it for
         approval); delivered, denied, expired (final, from a hold); refused (the session
         refuses peers; final); dropped (with a reason; final); unknown (written into the inbox and
         still open when the daemon restarted; final, never told, D25). Open set: an unknown state
@@ -1225,7 +1227,8 @@ components:
         have arrived; A1); route_failed (the hub could not write it into the agent's hub
         session, A1; for an idle hosted T3 thread, nothing was sent because the t3 CLI
         failed (thread show or thread send) or the thread is waiting on its user's answer, which a
-        send would supply). Open set.
+        send would supply; for agy, the message could not be stored, 64 were already waiting, or the
+        session had just ended). Open set.
       type: string
       x-amesh-open: true
       enum: [rate-limited, queue-full, duplicate, hop-loop, hop-runaway, oversized, session_gone, unknown_session, queue_expired, ended, interrupted, route_failed]
@@ -1491,7 +1494,7 @@ components:
         line before the closing tag. For a delivery from the hub it names the peer's address and the
         conversation's endpoint id:
         (amesh: <name> cannot see what you write here. To answer, call send_message with to="<address>" and reply_to="<endpoint id>".)
-        A same-machine conversation involving Codex uses the message UUID as reply_to. For two Claude Code sessions it names only the address:
+        A same-machine conversation involving Codex or agy uses the message UUID as reply_to. For two Claude Code sessions it names only the address:
         (amesh: <name> cannot see what you write here. To answer, call send_message with to="<address>".)
         A sender with no assigned address gets the native line, SendMessage with the frame's exact
         from address. send_message with reply_to is sent to that endpoint exactly as a native reply
@@ -2031,8 +2034,8 @@ components:
           c3n-MHUOLraqLSy4lX8rIw
           deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEQCIAas7sf-jZ4q7jwFTEYycH797_eHZSNVGXo1VV0aw541AiB3HvlRPpHRsIlFfzCdIncKdsBUs5Cg2W3tEenraOrd9A
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEQCIAas7sf-jZ4q7jwFTEYycH797_eHZSNVGXo1VV0aw541AiB3HvlRPpHRsIlFfzCdIncKdsBUs5Cg2W3tEenraOrd9A
+        signature: MEUCIDaSrFGWufn19a-2HZJq1ds8OiC0GqHC0HTlIIY0d3e5AiEA23edjPK0N2738-vV6_qqEhBflIz0Aub3kyecYK9Ikd8
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIDaSrFGWufn19a-2HZJq1ds8OiC0GqHC0HTlIIY0d3e5AiEA23edjPK0N2738-vV6_qqEhBflIz0Aub3kyecYK9Ikd8
         signatureValid: true
     sigEventsConnect:
       summary: 'Valid, GET /peer/events'
@@ -2056,8 +2059,8 @@ components:
           gDZl6DWT3atXh6Z_x2AT1A
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIBV3aM_rT5hzWK1JoyTYWBvRW_rSwzDxXH2dFWY5r2wFAiEA76jzkmzsuxdVTg1ec5fFwATrJlNSqe9ws6UNg1i0m8c
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIBV3aM_rT5hzWK1JoyTYWBvRW_rSwzDxXH2dFWY5r2wFAiEA76jzkmzsuxdVTg1ec5fFwATrJlNSqe9ws6UNg1i0m8c
+        signature: MEYCIQCXiVIWFajYM7l2INxEB3_DNq3Qbumfzl-A5X2UjtZt0wIhAIvDWXg0iC0DT5loZj1qOu4txp89c_CzG2ImkncJqutZ
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQCXiVIWFajYM7l2INxEB3_DNq3Qbumfzl-A5X2UjtZt0wIhAIvDWXg0iC0DT5loZj1qOu4txp89c_CzG2ImkncJqutZ
         signatureValid: true
     sigGetPeersFilter:
       summary: 'Valid, GET /peer/peers with a filter'
@@ -2081,8 +2084,8 @@ components:
           4eIavNJcFsJcPJOWdcqsfg
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQC1zKa6RxyWZOdY_0emjeAmXjLFvdhVpSymFHDdItpNwQIhAO4W03uWGvSc09MJXq2U30pVjDU49BSLTMbcoW1JnObj
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQC1zKa6RxyWZOdY_0emjeAmXjLFvdhVpSymFHDdItpNwQIhAO4W03uWGvSc09MJXq2U30pVjDU49BSLTMbcoW1JnObj
+        signature: MEUCIGR8btigq14dtwBw8_-t-EPtYQoZD_ZqybBVC_m_f_1HAiEAkU_xuIRTK_ZUdWUiokuWG_Drw7R06vZAZ-NqhgYwSRg
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIGR8btigq14dtwBw8_-t-EPtYQoZD_ZqybBVC_m_f_1HAiEAkU_xuIRTK_ZUdWUiokuWG_Drw7R06vZAZ-NqhgYwSRg
         signatureValid: true
     sigPostMessage:
       summary: 'Valid, POST /peer/messages'
@@ -2106,8 +2109,8 @@ components:
           f302A6d7AdJeQ4Xd1umgBQ
           76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQDYJIpNsCJ3RM-0W8ESLAJIRXsx_YeCZmGFHxW4UXu9QgIgECRSia4jSIATyDGN4N9SUDW62JhaPPJzm76CdHG0ieo
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIQDYJIpNsCJ3RM-0W8ESLAJIRXsx_YeCZmGFHxW4UXu9QgIgECRSia4jSIATyDGN4N9SUDW62JhaPPJzm76CdHG0ieo
+        signature: MEUCIGycObwUVxUovYQdJ1p3AbOCYncpGjYIQSe4ygfUCXvyAiEA0faHdGt8ojzLBGHCf_CoEZAQbkk_w9BoFAZVE55CgkA
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIGycObwUVxUovYQdJ1p3AbOCYncpGjYIQSe4ygfUCXvyAiEA0faHdGt8ojzLBGHCf_CoEZAQbkk_w9BoFAZVE55CgkA
         signatureValid: true
     sigBadChangedBody:
       summary: 'Tampered body, must not verify'
@@ -2131,8 +2134,8 @@ components:
           agYlKuRtFDQDhynLE0sM7g
           316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQDrs-bR7nEYrrfun2Tbq3SJu6Ttkg0A5eJkQwnt1n9dtwIhAPn7Bro5aHQZEaau0rZI-AGzK1qmCt1Ll76FhvwYLTLa
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEYCIQDrs-bR7nEYrrfun2Tbq3SJu6Ttkg0A5eJkQwnt1n9dtwIhAPn7Bro5aHQZEaau0rZI-AGzK1qmCt1Ll76FhvwYLTLa
+        signature: MEUCID6yVU3dYOU8NLOaIJjNWOdMxnYD-s2BCSyMLa-Ye7TuAiEAwV8rjsYG0wI3K0ECSm16WAz18c0b5_k3KyV13WgMVY8
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCID6yVU3dYOU8NLOaIJjNWOdMxnYD-s2BCSyMLa-Ye7TuAiEAwV8rjsYG0wI3K0ECSm16WAz18c0b5_k3KyV13WgMVY8
         signatureValid: false
         note: Signed over the original body hash; the header carries the changed body hash, so the signature does not verify.
     envAgentMessage:
@@ -3299,7 +3302,7 @@ components:
       x-amesh-schema: LocalError
       dataValue:
         error: not_in_session
-        message: This only works inside a Claude Code session.
+        message: This only works inside a Claude Code, Codex or agy session.
     localExcluded:
       summary: 'A mesh pipe under AMESH_EXCLUDE or from a non-first config dir'
       x-amesh-status: 403

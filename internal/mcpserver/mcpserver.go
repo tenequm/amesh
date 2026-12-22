@@ -31,7 +31,6 @@ func CodexCall(ctx context.Context) CodexMetadata {
 	return CodexMetadata{Thread: thread, Turn: turn, Trigger: trigger, Message: message, Source: source}
 }
 
-// AgyCall returns the conversation that agy puts in a tool call's metadata.
 func AgyCall(ctx context.Context) registry.AgyConversation {
 	meta, _ := ctx.Value(callMetadata{}).(mcp.Meta)
 	id, _ := meta["antigravity.google/conversation_id"].(string)

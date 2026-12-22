@@ -32,10 +32,24 @@ var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$`)
 
 func ValidT3ThreadID(id string) bool { return t3ThreadID.MatchString(id) }
 
+const t3SenderNote = "[T3 Code: "
+
+// T3SenderNoted reports T3 Code's note on a prompt that another thread, a scheduled task or its tools sent.
+// T3 Code's ultrathink effort puts "Ultrathink:\n" before the note, and a context handoff puts the history
+// before "\n\nUser message:\n" and the note.
+func T3SenderNoted(prompt string) bool {
+	prompt = strings.TrimPrefix(prompt, "Ultrathink:\n")
+	return strings.HasPrefix(prompt, t3SenderNote) || strings.Contains(prompt, "\n\nUser message:\n"+t3SenderNote)
+}
+
+// HumanPrompt excludes the prompts that agents and tools write in place of the user.
+func HumanPrompt(prompt string) bool {
+	return !strings.HasPrefix(prompt, "<cross-session-message") && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
+}
+
 type Session struct {
-	T3ThreadID string
-	Codex, Agy bool
-	// AgyExe and AgyData are the executable and data directory of an agy session's own process.
+	T3ThreadID      string
+	Codex, Agy      bool
 	AgyExe, AgyData string
 	HumanTurn       string
 	Key

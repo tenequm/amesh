@@ -216,14 +216,18 @@ const (
 	pipeAdmissionPoll = 100 * time.Millisecond
 )
 
+// A Claude Code or Codex session started by agy may not be registered yet, so agy only answers for its direct children.
+var errAgyPending = errors.New("agy did not start this pipe directly, or its directory is unknown")
+
 func (d *daemon) resolvePipe(ctx context.Context, pid int) (registry.Session, error) {
 	deadline := time.Now().Add(pipeAdmissionWait)
 	for {
 		s, err := d.registry.Resolve(ctx, pid)
 		remaining := time.Until(deadline)
-		// A Claude Code session started by agy may not have its registry entry yet.
-		pending := registry.PendingEntry(err) || err == nil && s.Agy && pid != s.PID && !d.registry.Child(pid, s.PID)
-		if !pending || pid <= 0 || remaining <= 0 {
+		if err == nil && s.Agy && (s.CWD == "" || pid != s.PID && !d.registry.Child(pid, s.PID)) {
+			err = errAgyPending
+		}
+		if !registry.PendingEntry(err) && !errors.Is(err, errAgyPending) || pid <= 0 || remaining <= 0 {
 			return s, err
 		}
 		select {
@@ -261,8 +265,8 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s, err = d.resolvePipe(r.Context(), pid)
 	}
-	if err == nil && s.Agy && (parent != "" || s.CWD == "") {
-		err = errors.New("agy process is a lane child or its directory is unknown")
+	if err == nil && s.Agy && parent != "" {
+		err = errors.New("agy cannot be a lane child")
 	}
 	if err != nil {
 		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code, Codex or agy session.")
@@ -391,7 +395,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			return current, nil
 		}
 		if reg.bindAgy != nil {
-			current, e := d.registry.AgyCall(ctx, reg.key, mcpserver.AgyCall(ctx))
+			current, e := d.registry.AgyCall(reg.key, mcpserver.AgyCall(ctx))
 			if e != nil {
 				return registry.Session{}, e
 			}

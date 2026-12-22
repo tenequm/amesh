@@ -248,10 +248,10 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !idleT3(s), err
+	return s, available && !viaT3(s), err
 }
 
-func idleT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
+func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
 
 func (b *Backend) targetSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	m, ok := b.member(key)
@@ -307,7 +307,7 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	switch {
 	case err != nil:
 		slog.Warn("message delivery failed", "to", target.address, "error", err)
-	case receiver.Threaded() || idleT3(receiver):
+	case receiver.Threaded() || viaT3(receiver):
 		queued, err = b.writeThread(ctx, receiver, d)
 	default:
 		if err = b.relays.Write(ctx, d); err != nil {
@@ -326,11 +326,11 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 			b.localHops[pair]--
 		}
 		b.mu.Unlock()
-		if idleT3(receiver) {
+		if viaT3(receiver) {
 			return refused("Could not queue a turn for "+target.address+": "+err.Error(), nil), nil
 		}
 		return refused("The message could not be written to "+target.address+".", nil), nil
-	case queued && receiver.Agy && !idleT3(receiver):
+	case queued && receiver.Agy && !viaT3(receiver):
 		note = "Queued for " + target.address + ". It arrives with the next model call of that session."
 	case queued:
 		note = "Queued for the next idle turn of " + target.address + "."

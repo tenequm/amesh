@@ -73,6 +73,12 @@ func deliver(b *Backend, s registry.Session) ([]string, error) {
 	return texts, err
 }
 
+func wakePass(t *testing.T, b *Backend) {
+	t.Helper()
+	b.wakeHeldAgy(t.Context())
+	b.wakes.Wait()
+}
+
 func localOnly(b *Backend) {
 	cfg := b.cfg
 	cfg.HubURL = ""
@@ -123,8 +129,8 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	if err != nil || !res.Accepted || !strings.Contains(value(res.Note), "next model call") || wakes(t, log) != 1 {
 		t.Fatal("a busy session needs no wake", res, err)
 	}
-	b.agyWakes = map[string]time.Time{}
-	b.wakeHeldAgy(t.Context())
+	b.agyWakes = map[string]agyWake{}
+	wakePass(t, b)
 	if wakes(t, log) != 1 {
 		t.Fatal("woke before the retry interval")
 	}
@@ -137,8 +143,8 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	if err = b.store.Hold(s.MeshKey(), state.Held{ID: "old", Text: "old", At: time.Now().Add(-agyWakeRetry).UnixNano(), Expires: time.Now().Add(time.Hour).UnixNano()}); err != nil {
 		t.Fatal(err)
 	}
-	b.wakeHeldAgy(t.Context())
-	b.wakeHeldAgy(t.Context())
+	wakePass(t, b)
+	wakePass(t, b)
 	if wakes(t, log) != 2 {
 		t.Fatal("a stuck message must wake its busy session once")
 	}
@@ -173,11 +179,12 @@ func TestAgyWakesAreBounded(t *testing.T) {
 	for _, step := range []struct {
 		status string
 		last   time.Duration
+		failed bool
 		want   int
-	}{{"idle", 5 * time.Minute, 1}, {"busy", 50 * time.Minute, 1}, {"idle", 31 * time.Minute, 2}} {
+	}{{"idle", 5 * time.Minute, false, 1}, {"busy", 50 * time.Minute, false, 1}, {"idle", 31 * time.Minute, false, 2}, {"busy", 5 * time.Minute, true, 2}, {"busy", 31 * time.Minute, true, 3}} {
 		(*r)[0].Status = step.status
-		b.agyWakes[key] = now.Add(-step.last)
-		b.wakeHeldAgy(t.Context())
+		b.agyWakes[key] = agyWake{at: now.Add(-step.last), failed: step.failed}
+		wakePass(t, b)
 		if got := wakes(t, log); got != step.want {
 			t.Fatal(step, got)
 		}
@@ -189,7 +196,7 @@ type adoptions struct {
 	ids []string
 }
 
-func (a *adoptions) AdoptAgy(_ context.Context, _ registry.Key, id, _, _ string) {
+func (a *adoptions) AdoptAgy(_ registry.Key, id, _, _ string) {
 	a.ids = append(a.ids, id)
 }
 
@@ -412,5 +419,58 @@ func TestAgyHubDelivery(t *testing.T) {
 	}
 	if err := b.writeNotice(t.Context(), conn, notice{seq: 9, session: s.MeshKey(), source: "9", kind: "limit", cause: "limit", endpoint: "pe_one", peer: "atlas", detail: "paused"}); err != nil {
 		t.Fatal("a notice that cannot be stored must not stop the event stream", err)
+	}
+}
+
+func TestAgyHumanTurnCountsOnce(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/sessions/{key}/human": func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "down", http.StatusServiceUnavailable) },
+	})
+	s, _ := agySession(t, agyAccepted)
+	s.HumanTurn = "2026-01-01T00:00:00Z/000000001"
+	*r = testRegistry{s}
+	connect(t, b, s)
+	key := s.MeshKey()
+	pair := [2]string{key, "other"}
+	hops := func(turn string, want int64) {
+		t.Helper()
+		b.localHops[pair] = 5
+		s.HumanTurn = turn
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		_ = b.HumanTurn(ctx, s)
+		if b.localHops[pair] != want {
+			t.Fatal("local count after turn", turn, b.localHops[pair])
+		}
+	}
+	hops(s.HumanTurn, 0)
+	hops(s.HumanTurn, 5) // The hub has not accepted the turn, so it is reported again.
+	b.mu.Lock()
+	b.forgetMember(key, s)
+	b.mu.Unlock()
+	connect(t, b, s)
+	if b.localHops[pair] != 5 {
+		t.Fatal("ending the member cleared its count")
+	}
+	hops(s.HumanTurn, 5)
+	hops("2026-01-01T00:00:01Z/000000004", 0)
+}
+
+func TestAgyHeldMessageOfEndedSession(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	localOnly(b)
+	s, _ := agySession(t, agyAccepted)
+	*r = testRegistry{s}
+	connect(t, b, s)
+	*r = nil
+	if _, err := b.holdAgy(t.Context(), s, "late", "text"); !errors.Is(err, os.ErrNotExist) || len(b.store.Held(s.MeshKey())) != 0 {
+		t.Fatal("accepted a message for a session that has ended", err)
+	}
+	if err := b.store.Hold(s.MeshKey(), state.Held{ID: "old", At: 1, Expires: 2}); err != nil {
+		t.Fatal(err)
+	}
+	wakePass(t, b)
+	if len(b.store.HeldSince()) != 0 {
+		t.Fatal("an expired message stays in the state file")
 	}
 }
