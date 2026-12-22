@@ -219,7 +219,9 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 			if h.Body.Error == contract.ErrorCodeMachineNotFound || h.Body.Error == contract.ErrorCodeSpawnUnsupported {
 				_, machines := b.directory(ctx)
 				for _, m := range machines {
-					result.Known = append(result.Known, m.Name)
+					if q.Client == "" || q.Client == "claude" || m.Clients != nil && slices.Contains(*m.Clients, contract.SpawnClient(q.Client)) {
+						result.Known = append(result.Known, m.Name)
+					}
 				}
 			}
 			break
