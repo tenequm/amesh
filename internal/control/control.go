@@ -258,7 +258,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	var codex *registry.CodexPipe
 	launch := r.URL.Query().Get("launch")
 	if launch != "" {
-		codex = d.registry.OpenCodexAgent(pid)
+		codex = d.registry.OpenCodexAgent(pid, launch)
 		if codex == nil {
 			reject(w, 403, contract.LocalErrorErrorNotInSession, "Unknown agent.")
 			return

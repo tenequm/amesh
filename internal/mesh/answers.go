@@ -116,6 +116,9 @@ func (b *Backend) sendReplies(ctx context.Context, id string) error {
 				return err
 			}
 		} else if target, live := b.member(a.Local); live {
+			b.mu.Lock()
+			delete(b.away, id)
+			b.mu.Unlock()
 			s := a.Session
 			s.FromMode = reply.FromMode
 			s.SocketPath = cmp.Or(s.SocketPath, a.Socket)
@@ -127,6 +130,8 @@ func (b *Backend) sendReplies(ctx context.Context, id string) error {
 			if !result.Accepted {
 				slog.Info("agent answer refused", "id", id, "reason", value(result.Reason))
 			}
+		} else if b.awaitLauncher(a) {
+			return nil
 		}
 		if err := b.update(id, func(v *launch) { v.Replies = v.Replies[1:] }); err != nil {
 			return err

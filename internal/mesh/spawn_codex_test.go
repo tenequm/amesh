@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +26,7 @@ import (
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/hub/hubtest"
 	"github.com/tenequm/amesh/internal/registry"
+	"github.com/tenequm/amesh/internal/relay"
 )
 
 func TestSpawnClientNegotiation(t *testing.T) {
@@ -81,8 +83,12 @@ type (
 		loaded                               map[string]bool
 		turns                                map[string][]wire
 		latest, lose, archiveError, reviewer string
-		replay                               bool
+		replay, unread, hangInterrupt        bool
+		unrecorded                           int
+		resumeError                          string
+		full                                 []string
 		refused                              chan string
+		stopWatch                            func()
 	}
 )
 
@@ -140,6 +146,9 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 		if lost {
 			return
 		}
+		if req.Method == "turn/interrupt" && f.hangInterrupt {
+			continue
+		}
 		if replay {
 			for _, id := range []string{"foreign", "descendant", req.Params["threadId"].(string)} {
 				if wsjson.Write(r.Context(), ws, wire{"method": "item/tool/requestUserInput", "id": id, "params": wire{"threadId": id}}) != nil {
@@ -156,8 +165,20 @@ func (f *fakeServer) serve(w http.ResponseWriter, r *http.Request) {
 func (f *fakeServer) respond(method string, p wire) (wire, wire, bool) {
 	id, _ := p["threadId"].(string)
 	switch method {
-	case "initialize", "thread/name/set", "turn/interrupt", "thread/unsubscribe":
+	case "initialize", "thread/name/set", "thread/unsubscribe":
+	case "turn/interrupt":
+		turn := f.turns[id][0]
+		if turn["status"] != "inProgress" {
+			return nil, wire{"code": -32600, "message": "no active turn to interrupt"}, false
+		}
+		if !f.hangInterrupt {
+			turn["status"], turn["completedAt"] = "interrupted", 1
+		}
 	case "thread/read":
+		if f.unread {
+			f.unread = false
+			return nil, wire{"code": -32001, "message": "Server overloaded; retry later."}, false
+		}
 		parent := ""
 		if id == "descendant" {
 			parent = f.latest
@@ -180,6 +201,9 @@ func (f *fakeServer) respond(method string, p wire) (wire, wire, bool) {
 			id = uuid.NewString()
 			f.latest = id
 		}
+		if method == "thread/resume" && f.resumeError != "" {
+			return nil, wire{"code": -32600, "message": f.resumeError}, false
+		}
 		f.loaded[id] = true
 		status := "idle"
 		if turns := f.turns[id]; len(turns) > 0 && turns[0]["status"] == "inProgress" {
@@ -189,16 +213,27 @@ func (f *fakeServer) respond(method string, p wire) (wire, wire, bool) {
 	case "thread/loaded/list":
 		return wire{"data": slices.Collect(maps.Keys(f.loaded))}, nil, false
 	case "thread/turns/list":
-		if p["itemsView"] != "full" || p["sortDirection"] != "desc" {
+		if p["itemsView"] != "full" && p["itemsView"] != "notLoaded" || p["sortDirection"] != "desc" || p["limit"] != 1.0 {
 			f.t.Error("incomplete history")
 		}
-		turns := f.turns[id]
+		at := 0
 		if p["cursor"] != nil {
-			turns = turns[1:]
-		} else if len(turns) > 1 {
-			return wire{"data": turns[:1], "nextCursor": "older"}, nil, false
+			at, _ = strconv.Atoi(p["cursor"].(string))
 		}
-		return wire{"data": turns}, nil, false
+		if at >= len(f.turns[id]) {
+			return wire{"data": []wire{}}, nil, false
+		}
+		turn := maps.Clone(f.turns[id][at])
+		if p["itemsView"] == "notLoaded" {
+			turn["items"] = []wire{}
+		} else {
+			f.full = append(f.full, turn["id"].(string))
+		}
+		page := wire{"data": []wire{turn}}
+		if at+1 < len(f.turns[id]) {
+			page["nextCursor"] = strconv.Itoa(at + 1)
+		}
+		return page, nil, false
 	case "turn/start":
 		if p["turnTrigger"] != "amesh" || p["clientUserMessageId"] == nil || p["approvalPolicy"] != "on-request" || p["approvalsReviewer"] != "auto_review" {
 			f.t.Error("wrong submission")
@@ -220,6 +255,11 @@ func (f *fakeServer) respond(method string, p wire) (wire, wire, bool) {
 			turns = append([]wire{{"id": u.String(), "status": "inProgress", "items": []wire{}}}, turns...)
 		}
 		turn := turns[0]
+		if f.unrecorded > 0 {
+			f.unrecorded--
+			f.turns[id] = turns
+			return wire{"turn": maps.Clone(turn)}, nil, false
+		}
 		turn["items"] = append(turn["items"].([]wire), wire{"type": "userMessage", "clientId": p["clientUserMessageId"]})
 		f.turns[id] = turns
 		return wire{"turn": maps.Clone(turn)}, nil, loss == "after"
@@ -264,13 +304,18 @@ set -eu
 test "$*" = "app-server daemon start"
 ln -s "$CODEX_HOME/app.sock" "$CODEX_HOME/app-server-control/app-server-control.sock"
 `)
-	app := codex.New(home, b.cfg.CodexBin)
-	b.threads[home] = app
-	ctx, cancel := context.WithCancel(t.Context())
+	f.watch(b)
+	t.Cleanup(func() { f.stopWatch(); b.wakes.Wait() })
+	return f
+}
+
+func (f *fakeServer) watch(b *Backend) {
+	app := codex.New(f.home, b.cfg.CodexBin)
+	b.threads[f.home] = app
+	ctx, cancel := context.WithCancel(f.t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); app.Watch(ctx) }()
-	t.Cleanup(func() { cancel(); <-done; b.wakes.Wait() })
-	return f
+	f.stopWatch = func() { cancel(); <-done }
 }
 
 func spawnCodex(t *testing.T, b *Backend, caller registry.Session) launch {
@@ -334,8 +379,8 @@ func TestCodexLaunchAndUnload(t *testing.T) {
 	}
 	send := func() {
 		res, e := b.SendMessage(t.Context(), caller, contract.McpSendMessageArguments{To: a.Address, Message: "more"})
-		if e != nil || !res.Accepted {
-			t.Error("send failed", e)
+		if e != nil || !res.Accepted || !strings.Contains(value(res.Note), "joins the running turn") {
+			t.Error("send failed", e, value(res.Note))
 		}
 	}
 	send()
@@ -357,7 +402,7 @@ func TestCodexLaunchAndUnload(t *testing.T) {
 	f.change(func() { delete(f.loaded, id) })
 	f.notify(t, id, "notLoaded")
 	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
-	if b.record(a.ID).countsTowardLimit() {
+	if b.countsTowardLimit(b.record(a.ID)) {
 		t.Fatal("unloaded agent held the limit")
 	}
 	var sends sync.WaitGroup
@@ -397,7 +442,7 @@ func TestCodexCrashGrace(t *testing.T) {
 	f := fakeCodex(t, b)
 	a := spawnCodex(t, b, caller)
 	f.finish(a.Session.SessionID, "interrupted", false)
-	f.disconnect(t)
+	f.restart(t)
 	runUntil(t, b, func() bool { return !b.record(a.ID).Interrupted.IsZero() })
 	c := codexAgent{b, b.app(a)}
 	synctest.Test(t, func(t *testing.T) {
@@ -420,14 +465,17 @@ func TestCodexCrashGrace(t *testing.T) {
 	})
 }
 
-func restartMesh(t *testing.T, b *Backend) {
+func restartMesh(t *testing.T, b *Backend, f *fakeServer) {
 	t.Helper()
 	b.wakes.Wait()
+	f.stopWatch()
+	f.watch(b)
 	b.members = map[string]member{}
 	b.agents = map[string]launch{}
 	if err := b.restore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	waitAgent(t, b.threads[f.home].(*codex.App).Connected)
 	b.runAgents()
 	b.wakes.Wait()
 }
@@ -451,13 +499,13 @@ func TestCodexRestoreAndRollback(t *testing.T) {
 			t.Fatal("old daemon would run a Codex launch")
 		}
 	}
-	restartMesh(t, b)
+	restartMesh(t, b, f)
 	if value(b.record(orphan.ID).Result.Reason) != "launch_failed" || f.count("thread/start") != 1 || len(replies) > 0 {
 		t.Fatal("unsafe adoption")
 	}
 	f.finish(id, "completed", true)
-	restartMesh(t, b)
-	restartMesh(t, b)
+	restartMesh(t, b, f)
+	restartMesh(t, b, f)
 	if !strings.Contains(inboxFrame(t, replies), "answer") || len(replies) != 0 {
 		t.Fatal("missing or duplicate answer")
 	}
@@ -469,7 +517,7 @@ func TestCodexRestoreAndRollback(t *testing.T) {
 		t.Fatal("notice not submitted")
 	}
 	f.finish(id, "completed", true)
-	restartMesh(t, b)
+	restartMesh(t, b, f)
 	if len(replies) != 0 || b.record(a.ID).LastTurn == a.ActiveTurn {
 		t.Fatal("notice-only turn was answered or missed")
 	}
@@ -519,12 +567,19 @@ func (f *fakeServer) disconnect(t *testing.T) {
 	waitAgent(t, func() bool { return f.count("initialize") > n })
 }
 
+// restart loses the loaded threads too, as a new app-server process does.
+func (f *fakeServer) restart(t *testing.T) {
+	t.Helper()
+	f.change(func() { clear(f.loaded) })
+	f.disconnect(t)
+}
+
 func TestCodexReconnectAndRequests(t *testing.T) {
 	b, _, caller, _, _, replies := localAgent(t)
 	f := fakeCodex(t, b)
 	a := spawnCodex(t, b, caller)
 	id := a.Session.SessionID
-	f.change(func() { f.replay = true })
+	f.change(func() { f.replay = true; f.unread = true })
 	f.disconnect(t)
 	runUntil(t, b, func() bool { return len(f.refused) >= 2 })
 	answers := []string{<-f.refused, <-f.refused}
@@ -611,7 +666,7 @@ func TestCodexToolIdentity(t *testing.T) {
 	home := f.home
 	r := registry.New(nil, home)
 	r.CodexLaunch = b.codexCaller
-	r.CodexManaged = b.managedThread
+	r.CodexManaged = b.managedLaunch
 	dir := home + "/thread-writer-locks"
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -627,8 +682,10 @@ func TestCodexToolIdentity(t *testing.T) {
 		}
 		return file
 	}
+	childDir := home
 	child := func() int {
 		cmd := exec.CommandContext(t.Context(), "sleep", "60")
+		cmd.Dir = childDir
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
@@ -651,7 +708,8 @@ func TestCodexToolIdentity(t *testing.T) {
 	two := spawnCodex(t, b, caller)
 	first := hold(one.Session.SessionID)
 	hold(two.Session.SessionID)
-	marked := r.OpenCodexAgent(child())
+	childDir = home + "/work/app"
+	marked := r.OpenCodexAgent(child(), one.ID)
 	unmarked := r.OpenCodexPipe(t.Context(), child())
 	for _, pipe := range []*registry.CodexPipe{marked, unmarked} {
 		if pipe == nil {
@@ -794,5 +852,326 @@ func TestCodexTurnEventAndRevert(t *testing.T) {
 	runUntil(t, b, func() bool { return b.record(a.ID).LastTurn == last.String() })
 	if !strings.Contains(inboxFrame(t, replies), "earlier") || !strings.Contains(inboxFrame(t, replies), "newest") || len(replies) > 0 {
 		t.Fatal("wrong replay order")
+	}
+}
+
+func (f *fakeServer) next(thread, text string) string {
+	id, _ := uuid.NewV7()
+	f.change(func() {
+		f.turns[thread] = append([]wire{{"id": id.String(), "status": "completed", "completedAt": 1, "items": []wire{{"type": "agentMessage", "text": text}}}}, f.turns[thread]...)
+	})
+	return id.String()
+}
+
+func sendMore(t *testing.T, b *Backend, caller registry.Session, a launch) {
+	t.Helper()
+	res, err := b.SendMessage(t.Context(), caller, contract.McpSendMessageArguments{To: a.Address, Message: "more"})
+	if err != nil || !res.Accepted {
+		t.Fatal("send failed", err)
+	}
+	b.wakes.Wait()
+}
+
+func hostLauncher(b *Backend, key string, hosted bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m := b.members[key]
+	m.hosted = hosted
+	b.members[key] = m
+}
+
+func TestCodexAnswerWaitsForLauncher(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	hostLauncher(b, a.Local, false)
+	f.finish(id, "completed", true)
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return b.record(a.ID).LastTurn == a.ActiveTurn })
+	if len(b.record(a.ID).Replies) != 1 {
+		t.Fatal("answer dropped while the launcher reconnects")
+	}
+	hostLauncher(b, a.Local, true)
+	runUntil(t, b, func() bool { return len(b.record(a.ID).Replies) == 0 })
+	if !strings.Contains(inboxFrame(t, replies), "answer") {
+		t.Fatal("missing answer")
+	}
+	hostLauncher(b, a.Local, false)
+	last := f.next(id, "unwanted")
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return b.record(a.ID).LastTurn == last })
+	b.mu.Lock()
+	b.away[a.ID] = time.Now().Add(-launcherGrace)
+	b.mu.Unlock()
+	runUntil(t, b, func() bool { return len(b.record(a.ID).Replies) == 0 })
+	if len(replies) != 0 {
+		t.Fatal("answer to an ended launcher")
+	}
+}
+
+func TestCodexMessageWaitsForContinuation(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.finish(id, "interrupted", false)
+	f.restart(t)
+	runUntil(t, b, func() bool { return !b.record(a.ID).Interrupted.IsZero() })
+	sendMore(t, b, caller, a)
+	if f.count("turn/start") != 1 {
+		t.Fatal("message replaced the turn that Codex continues")
+	}
+	f.next(id, "continued")
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return f.count("turn/start") == 2 })
+	if !strings.Contains(inboxFrame(t, replies), "continued") || len(b.record(a.ID).Held) != 0 {
+		t.Fatal("message or continuation lost")
+	}
+}
+
+func TestCodexRevertedInterruption(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.finish(id, "interrupted", false)
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return !b.record(a.ID).Interrupted.IsZero() })
+	f.change(func() { f.turns[id] = nil })
+	runUntil(t, b, func() bool { return b.record(a.ID).Interrupted.IsZero() })
+	if f.count("thread/unsubscribe") != 1 {
+		t.Fatal("reverted turn keeps the thread loaded")
+	}
+}
+
+func TestCodexLostQueuedMessage(t *testing.T) {
+	for _, losses := range []int{1, 2} {
+		b, _, caller, _, _, replies := localAgent(t)
+		f := fakeCodex(t, b)
+		a := spawnCodex(t, b, caller)
+		id := a.Session.SessionID
+		f.change(func() { f.unrecorded = losses })
+		sendMore(t, b, caller, a)
+		if len(b.record(a.ID).Held) != 0 || len(b.record(a.ID).Unseen) == 0 {
+			t.Fatal("queued message not remembered")
+		}
+		f.finish(id, "interrupted", false)
+		f.next(id, "continued")
+		f.restart(t)
+		runUntil(t, b, func() bool { return f.count("turn/start") == 3 })
+		if !strings.Contains(inboxFrame(t, replies), "continued") {
+			t.Fatal("missing continuation")
+		}
+		f.finish(id, "completed", true)
+		f.notify(t, id, "idle")
+		runUntil(t, b, func() bool { return len(b.record(a.ID).Unseen) == 0 })
+		restartMesh(t, b, f)
+		if !strings.Contains(inboxFrame(t, replies), "answer") || f.count("turn/start") != 3 || len(b.record(a.ID).Held) != 0 {
+			t.Fatal("message repeated more than once")
+		}
+	}
+}
+
+func TestCodexPendingAcrossLogs(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	if err := b.store.SetLog("old"); err != nil {
+		t.Fatal(err)
+	}
+	a := spawnCodex(t, b, caller)
+	d := relay.Delivery{ID: uuid.NewString(), Log: "old", Session: a.Session.MeshKey()}
+	if err := b.update(a.ID, func(v *launch) { v.Held = []relay.Delivery{d}; v.Pending = d.ID }); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.store.SetLog("new"); err != nil {
+		t.Fatal(err)
+	}
+	f.change(func() {
+		turn := f.turns[a.Session.SessionID][0]
+		turn["items"] = append(turn["items"].([]wire), wire{"type": "userMessage", "clientId": d.ID})
+	})
+	c := codexAgent{b, b.app(a)}
+	if err := c.recoverTurn(t.Context(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if known, err := b.store.Contains("new", d.ID); !known || err != nil {
+		t.Fatal("submitted message would be sent again", err)
+	}
+}
+
+func TestCodexLargeTurn(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.change(func() {
+		turn := f.turns[id][0]
+		turn["items"] = append(turn["items"].([]wire), wire{"type": "imageGeneration", "result": strings.Repeat("A", 33<<20)})
+	})
+	f.finish(id, "completed", true)
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return len(replies) > 0 })
+	inboxFrame(t, replies)
+	f.change(func() { f.full = nil })
+	f.notify(t, id, "idle")
+	loads := f.count("thread/turns/list")
+	runUntil(t, b, func() bool { return f.count("thread/turns/list") > loads })
+	f.change(func() {
+		if len(f.full) != 0 || f.calls["initialize"] != 1 {
+			t.Error("handled turn loaded again or connection lost")
+		}
+	})
+}
+
+func TestCodexUnavailable(t *testing.T) {
+	stop := func(b *Backend, a launch) launch {
+		if err := b.acceptStop(t.Context(), a.Session.MeshKey(), uuid.NewString(), ""); err != nil {
+			t.Fatal(err)
+		}
+		b.wakes.Wait()
+		return b.record(a.ID)
+	}
+	t.Run("home", func(t *testing.T) {
+		b, _, caller, _, _, replies := localAgent(t)
+		f := fakeCodex(t, b)
+		a := spawnCodex(t, b, caller)
+		app := b.threads[f.home]
+		delete(b.threads, f.home)
+		sendMore(t, b, caller, a)
+		if len(b.record(a.ID).Held) != 0 || !strings.Contains(inboxFrame(t, replies), "did not arrive") {
+			t.Fatal("undeliverable message held")
+		}
+		if got := stop(b, a); got.State == "closing" || got.State == "closed" {
+			t.Fatal("close did not fail", got.State)
+		}
+		b.threads[f.home] = app
+	})
+	t.Run("resume", func(t *testing.T) {
+		b, _, caller, _, _, replies := localAgent(t)
+		f := fakeCodex(t, b)
+		a := spawnCodex(t, b, caller)
+		f.finish(a.Session.SessionID, "completed", true)
+		f.change(func() { f.resumeError = "invalid config" })
+		f.disconnect(t)
+		runUntil(t, b, func() bool { return b.record(a.ID).LastTurn == a.ActiveTurn })
+		if !strings.Contains(inboxFrame(t, replies), "answer") {
+			t.Fatal("refused resume lost the answer")
+		}
+		sendMore(t, b, caller, a)
+		if len(b.record(a.ID).Held) != 0 || !strings.Contains(inboxFrame(t, replies), "did not arrive") {
+			t.Fatal("undeliverable message held")
+		}
+		if got := stop(b, a); got.State != "closed" {
+			t.Fatal("refused resume blocked the close", got.State)
+		}
+	})
+}
+
+func TestCodexStuckInterrupt(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	f.change(func() { f.hangInterrupt = true })
+	res := b.StopAgent(t.Context(), caller, contract.McpStopAgentArguments{Address: a.Address})
+	if !res.Stopped || f.count("thread/archive") != 1 || f.count("initialize") != 1 {
+		t.Fatal("close waited for the turn", value(res.Reason))
+	}
+}
+
+func TestCodexIdleAgentLeavesDaemonStopped(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.finish(id, "completed", true)
+	f.notify(t, id, "idle")
+	runUntil(t, b, func() bool { return f.count("thread/unsubscribe") == 1 })
+	if err := os.Remove(f.home + "/app-server-control/app-server-control.sock"); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	ws := f.ws
+	f.mu.Unlock()
+	ws.CloseNow()
+	runUntil(t, b, func() bool { return b.app(a).Absent() })
+	b.runAgents()
+	b.wakes.Wait()
+	if b.app(a).Connected() || b.countsTowardLimit(b.record(a.ID)) {
+		t.Fatal("idle agent restarted the daemon or holds the limit")
+	}
+	sendMore(t, b, caller, a)
+	runUntil(t, b, func() bool { return f.count("turn/start") == 2 })
+}
+
+func TestCodexCloseRetryAfterInterrupt(t *testing.T) {
+	b, _, caller, _, _, replies := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	f.change(func() { f.archiveError = "draining" })
+	if err := b.acceptStop(t.Context(), a.Session.MeshKey(), uuid.NewString(), ""); err != nil {
+		t.Fatal(err)
+	}
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "closed" })
+	if f.count("turn/interrupt") != 1 || f.count("thread/archive") != 2 || len(replies) != 0 {
+		t.Fatal("close reported its own interruption")
+	}
+}
+
+func TestCodexNoticeLeavesAgentUnloaded(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.finish(id, "completed", true)
+	f.change(func() { delete(f.loaded, id) })
+	f.notify(t, id, "notLoaded")
+	runUntil(t, b, func() bool { return b.record(a.ID).State == "idle" })
+	if err := b.update(a.ID, func(v *launch) { v.Held = []relay.Delivery{{ID: uuid.NewString(), Notice: true}} }); err != nil {
+		t.Fatal(err)
+	}
+	runUntil(t, b, func() bool { return len(b.record(a.ID).Held) == 0 })
+	if f.count("turn/start") != 1 || f.count("thread/resume") != 0 {
+		t.Fatal("notice loaded the agent")
+	}
+}
+
+func TestCodexOfferConditions(t *testing.T) {
+	b, _, _, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	if !b.offersCodex() {
+		t.Fatal("missing offer")
+	}
+	b.cfg.CodexHomes = []string{f.home + "/missing"}
+	if b.offersCodex() {
+		t.Fatal("offered without a Codex home")
+	}
+	b.cfg.CodexHomes = []string{f.home}
+	b.cfg.CodexBin = f.home + "/missing"
+	if b.offersCodex() {
+		t.Fatal("offered without the Codex CLI")
+	}
+}
+
+func TestCodexUnsavedTurn(t *testing.T) {
+	b, _, caller, _, _, _ := localAgent(t)
+	f := fakeCodex(t, b)
+	a := spawnCodex(t, b, caller)
+	id := a.Session.SessionID
+	f.change(func() { f.unrecorded = 2 })
+	sendMore(t, b, caller, a)
+	sendMore(t, b, caller, a)
+	want := b.record(a.ID).Unseen
+	f.change(func() { f.turns[id] = nil })
+	f.restart(t)
+	runUntil(t, b, func() bool { return f.count("turn/start") == 5 && len(b.record(a.ID).Held) == 0 })
+	var got []string
+	f.change(func() {
+		for _, item := range f.turns[id][0]["items"].([]wire) {
+			got = append(got, item["clientId"].(string))
+		}
+	})
+	if len(want) != 2 || len(got) != 2 || got[0] != want[0].Delivery.ID || got[1] != want[1].Delivery.ID {
+		t.Fatal("messages of a turn that was never saved are lost or out of order")
 	}
 }

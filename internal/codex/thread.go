@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -28,7 +29,11 @@ func (l Launch) config() (map[string]any, error) {
 	return map[string]any{"mcp_servers.amesh": map[string]any{"enabled": true, "command": exe, "args": []string{"mcp"}, "env": env}}, nil
 }
 
-var ErrPermissions = errors.New("unexpected Codex launch permissions")
+var (
+	ErrPermissions = errors.New("unexpected Codex launch permissions")
+	// ErrFinal marks a failure that a repeated call cannot fix.
+	ErrFinal = errors.New("codex agent unavailable")
+)
 
 type threadResult struct {
 	Reviewer string `json:"approvalsReviewer"`
@@ -45,7 +50,7 @@ type threadResult struct {
 }
 
 func (res threadResult) validate() error {
-	if res.Reviewer != "auto_review" || res.Sandbox.Type != "workspaceWrite" {
+	if res.Reviewer != "auto_review" || res.Sandbox.Type != "workspaceWrite" && res.Sandbox.Type != "readOnly" {
 		return ErrPermissions
 	}
 	return nil
@@ -78,7 +83,7 @@ func (a *App) Start(ctx context.Context, l Launch) (string, error) {
 }
 
 func (a *App) Name(ctx context.Context, id, name string) error {
-	r, err := a.connection(ctx, true)
+	r, err := a.connection(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -108,26 +113,38 @@ func rpcMessage(err error, parts ...string) bool {
 }
 
 func gone(err error) bool {
-	return rpcMessage(err, "is archived", "already archived", "no rollout found")
+	return rpcMessage(err, "is archived", "no rollout found")
 }
 
 func (r *rpc) history(ctx context.Context, id, last string) ([]Turn, error) {
-	params := map[string]any{"threadId": id, "itemsView": "full", "sortDirection": "desc", "limit": 20, "deferImages": true}
+	type turnPage struct {
+		Data []Turn `json:"data"`
+		Next string `json:"nextCursor"`
+	}
+	params := map[string]any{"threadId": id, "itemsView": "notLoaded", "sortDirection": "desc", "limit": 1}
+	list := func() (turnPage, error) {
+		var page turnPage
+		err := r.call(ctx, "thread/turns/list", params, &page)
+		if rpcMessage(err, "not materialized yet") || gone(err) {
+			err = nil
+		}
+		return page, err
+	}
+	// The items of a handled turn can be many megabytes, so they are not read again.
+	newest, err := list()
+	if err != nil || len(newest.Data) == 0 || newest.Data[0].ID != "" && newest.Data[0].ID <= last {
+		return nil, err
+	}
+	params["itemsView"] = "full"
 	var turns []Turn
 	for {
-		var page struct {
-			Data []Turn `json:"data"`
-			Next string `json:"nextCursor"`
-		}
-		if err := r.call(ctx, "thread/turns/list", params, &page); err != nil {
-			if rpcMessage(err, "not materialized yet") || gone(err) {
-				break
-			}
+		page, err := list()
+		if err != nil {
 			return nil, err
 		}
 		for _, turn := range page.Data {
 			if turn.ID == "" {
-				return nil, errors.New("missing turn id")
+				return nil, fmt.Errorf("%w: missing turn id", ErrFinal)
 			}
 			// Codex turn IDs are UUIDv7. A revert may have removed the cursor itself.
 			if turn.ID <= last {
@@ -159,7 +176,7 @@ func (a *App) subscribe(ctx context.Context, r *rpc, id string, l Launch, loaded
 		return err
 	}
 	if res.Thread.ID != id {
-		return errors.New("wrong thread resumed")
+		return fmt.Errorf("%w: wrong thread resumed", ErrFinal)
 	}
 	if err = res.validate(); err != nil {
 		r.subscribed.Store(id, false)
@@ -178,39 +195,47 @@ func (a *App) subscribe(ctx context.Context, r *rpc, id string, l Launch, loaded
 	return nil
 }
 
-func (a *App) Inspect(ctx context.Context, id, last string, l Launch) (bool, []Turn, error) {
+// A View is what Codex holds of a thread. Refused is why the thread cannot take messages, although its turns were read.
+type View struct {
+	Loaded  bool
+	Turns   []Turn
+	Refused error
+}
+
+func (a *App) Inspect(ctx context.Context, id, last string, l Launch) (View, error) {
 	a.mu.Lock()
 	a.managed[id] = false
 	a.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	r, err := a.connection(ctx, true)
+	var v View
+	r, err := a.connection(ctx, false)
 	if err != nil {
-		return false, nil, err
+		return v, err
 	}
-	loaded, err := r.hosts(ctx, id)
+	v.Loaded, err = r.hosts(ctx, id)
 	if err != nil {
-		return false, nil, err
+		return v, err
 	}
-	if loaded {
-		if err = a.subscribe(ctx, r, id, l, true); err != nil && !errors.Is(err, ErrPermissions) && !gone(err) {
-			return false, nil, err
+	if v.Loaded {
+		err = a.subscribe(ctx, r, id, l, true)
+		switch {
+		case Retry(err):
+			return v, err
+		case gone(err):
+			v.Loaded = false
+		default:
+			v.Refused = err
 		}
 	} else {
 		r.subscribed.Delete(id)
 	}
-	turns, historyErr := r.history(ctx, id, last)
-	if historyErr != nil {
-		return false, nil, historyErr
-	}
-	if gone(err) {
-		return false, turns, nil
-	}
-	return loaded, turns, err
+	v.Turns, err = r.history(ctx, id, last)
+	return v, err
 }
 
 func (a *App) Wake(ctx context.Context, id string, l Launch) error {
-	r, err := a.connection(ctx, true)
+	r, err := a.connection(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -220,7 +245,7 @@ func (a *App) Wake(ctx context.Context, id string, l Launch) error {
 func (a *App) Write(ctx context.Context, thread, id, content string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	r, err := a.connection(ctx, true)
+	r, err := a.connection(ctx, false)
 	if err != nil {
 		return "", err
 	}
@@ -250,12 +275,15 @@ func (a *App) Write(ctx context.Context, thread, id, content string) (string, er
 func (a *App) Archive(ctx context.Context, id, active string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	r, err := a.connection(ctx, true)
+	r, err := a.connection(ctx, false)
 	if err != nil {
 		return err
 	}
 	if active != "" {
-		_ = r.call(ctx, "turn/interrupt", map[string]string{"threadId": id, "turnId": active}, nil)
+		// Codex answers once the turn has ended. The archive ends a turn that does not stop in time.
+		stopCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		_ = r.call(stopCtx, "turn/interrupt", map[string]string{"threadId": id, "turnId": active}, nil)
+		stop()
 	}
 	err = r.call(ctx, "thread/archive", map[string]string{"threadId": id}, nil)
 	if err != nil && !gone(err) {
@@ -265,9 +293,11 @@ func (a *App) Archive(ctx context.Context, id, active string) error {
 	return nil
 }
 
+const overloaded = -32001
+
 func TemporarilyRefused(err error) bool {
 	e, ok := errors.AsType[*rpcError](err)
-	return ok && (e.Data.Reason == "serverShuttingDown" || rpcMessage(err, "is closing", "activeturnnotsteerable", "cannot steer"))
+	return ok && (e.Code == overloaded || e.Data.Reason == "serverShuttingDown" || rpcMessage(err, "is closing", "activeturnnotsteerable", "turn input: superseded"))
 }
 
 func Retry(err error) bool {
@@ -277,13 +307,13 @@ func Retry(err error) bool {
 	if _, ok := errors.AsType[*rpcError](err); ok {
 		return TemporarilyRefused(err)
 	}
-	return !errors.Is(err, ErrPermissions)
+	return !errors.Is(err, ErrPermissions) && !errors.Is(err, ErrFinal)
 }
 
 func (a *App) Unsubscribe(ctx context.Context, id string) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	r, err := a.connection(ctx, true)
+	r, err := a.connection(ctx, false)
 	if err != nil {
 		return err
 	}

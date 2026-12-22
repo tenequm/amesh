@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -32,7 +33,6 @@ type agentDriver interface {
 	startAndFind(context.Context, launch) error
 	stopFailedLaunch(context.Context, string) error
 	recoverTurn(context.Context, string) error
-	wakeAgent(context.Context, launch) error
 	writeAgent(context.Context, string, relay.Delivery) error
 	stop(context.Context, launch) (string, error)
 }
@@ -50,6 +50,8 @@ type launch struct {
 	LastTurn       string          `json:"lastTurn,omitzero"`
 	ActiveTurn     string          `json:"activeTurn,omitzero"`
 	Pending        string          `json:"pending,omitzero"`
+	Unseen         []submission    `json:"unseen,omitzero"`
+	Resent         map[string]bool `json:"resent,omitzero"`
 	Interrupted    time.Time       `json:"interrupted,omitzero"`
 	Notices        map[string]bool `json:"notices,omitzero"`
 
@@ -88,11 +90,11 @@ func (a launch) active() bool {
 	return a.State == "launching" || a.State == "running" || a.State == "idle" || a.State == "closing"
 }
 
-func (a launch) countsTowardLimit() bool {
-	if a.codex() {
-		return a.State == "launching" || a.active() && a.Loaded && !a.Removed
-	}
-	return a.active() && a.State != "idle"
+func (a *launch) popHeld() {
+	a.Resent = maps.Clone(a.Resent)
+	delete(a.Resent, a.Held[0].ID)
+	a.Held = a.Held[1:]
+	a.Pending = ""
 }
 
 func (a launch) open() bool          { return a.active() && a.State != "closing" }
@@ -166,6 +168,10 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 		}
 		if a.State == "launching" {
 			a.Attempted = true
+		}
+		if !a.Interrupted.IsZero() {
+			// Codex may have been down too, so it gets the whole time again.
+			a.Interrupted = time.Now()
 		}
 		b.agents[id] = a
 		if a.active() && a.codex() && a.Session.SessionID != "" && !a.Removed {
@@ -289,7 +295,7 @@ func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, 
 	var detail string
 	n := 0
 	for _, other := range b.agents {
-		if other.countsTowardLimit() {
+		if b.countsTowardLimit(other) {
 			n++
 		}
 	}
@@ -362,10 +368,11 @@ func (b *Backend) runAgents() {
 		if !a.Ended.IsZero() && time.Since(a.Ended) >= 24*time.Hour && !a.Report && !b.jobs[id] {
 			if err := b.store.PutAgent(id, nil); err == nil {
 				delete(b.agents, id)
+				delete(b.away, id)
 			}
 			continue
 		}
-		if a.ArchivePending || b.codexChanged(a) || a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
+		if a.ArchivePending || b.codexChanged(a) || a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 && !b.launcherAwayLocked(a) || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
 			b.scheduleLocked(id)
 		}
 	}
@@ -456,7 +463,10 @@ func (b *Backend) drive(ctx context.Context, id string) error {
 	}
 	if a.active() {
 		err := b.driver(a).recoverTurn(ctx, id)
-		blocked := errors.Is(err, codex.ErrPermissions)
+		if errors.Is(err, errWaiting) {
+			return b.sendReplies(ctx, id)
+		}
+		blocked := a.codex() && err != nil && !codex.Retry(err)
 		if err != nil && !blocked {
 			return err
 		}
@@ -547,6 +557,9 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 		if ok && (a.codex() || m.pipes > 0) && m.address != "" {
 			if a.Local != "" {
 				sender, live, err := b.targetSession(ctx, a.Local)
+				if err == nil && !live && a.codex() && pause(ctx, memberPoll) == nil {
+					continue // Its pipe can still be reconnecting after a restart.
+				}
 				if err != nil || !live {
 					return errors.New("launcher ended")
 				}
@@ -560,8 +573,9 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 					return
 				}
 				v.Brief = ""
-				v.Address = m.address
-				v.Loaded = v.codex()
+				if v.codex() {
+					v.Address, v.Loaded = m.address, true
+				}
 				v.State = "running"
 				v.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "started", Address: &m.address}
 				v.Report = a.Local != ""
@@ -799,7 +813,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 					return err
 				}
 			}
-			if err = b.update(id, func(v *launch) { v.Held = v.Held[1:]; v.Pending = "" }); err != nil {
+			if err = b.update(id, (*launch).popHeld); err != nil {
 				return err
 			}
 			continue
@@ -809,7 +823,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 			return err
 		}
 		if a.codex() && d.Notice && a.State == "idle" {
-			if err = b.update(id, func(v *launch) { v.Held = v.Held[1:]; v.Pending = "" }); err != nil {
+			if err = b.update(id, (*launch).popHeld); err != nil {
 				return err
 			}
 			continue
@@ -818,7 +832,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 			unwakeable = true
 		}
 		if !unwakeable && !a.codex() && (!live || s.SocketPath == "") {
-			if err = b.driver(a).wakeAgent(ctx, a); err != nil {
+			if err = b.wakeAgent(ctx, a); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -856,7 +870,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 				return err
 			}
 		}
-		if err := b.update(id, func(v *launch) { v.Held = v.Held[1:]; v.Pending = "" }); err != nil {
+		if err := b.update(id, (*launch).popHeld); err != nil {
 			return err
 		}
 	}

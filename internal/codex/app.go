@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -44,10 +45,10 @@ type App struct {
 	home, socket, bin string
 	mu                sync.RWMutex
 	status            map[string]string
-	managed           map[string]bool
+	managed           map[string]bool // Launched threads, true when one has to be read.
 	requests          chan connectRequest
 	current           *rpc
-	watching          bool
+	absent            bool
 }
 
 func New(home, bin string) *App {
@@ -110,6 +111,10 @@ type packet struct {
 }
 
 func (r *rpc) call(ctx context.Context, method string, params, out any) error {
+	// Writing with an ended context can close the connection that every other call shares.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	r.id++
 	id := r.id
@@ -122,6 +127,9 @@ func (r *rpc) call(ctx context.Context, method string, params, out any) error {
 	}
 	r.mu.Unlock()
 	if err := r.send(ctx, map[string]any{"id": id, "method": method, "params": params}); err != nil {
+		if reply != nil {
+			err = errors.Join(ErrDisconnected, err)
+		}
 		return err
 	}
 	for {
@@ -167,7 +175,8 @@ func (a *App) dial(ctx context.Context) (*rpc, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn.SetReadLimit(32 << 20)
+	// One turn can carry images of any size, and a refused message would end the shared connection each time it is read.
+	conn.SetReadLimit(-1)
 	return &rpc{
 		send:  func(ctx context.Context, v any) error { return wsjson.Write(ctx, conn, v) },
 		read:  func(ctx context.Context, p *packet) error { return wsjson.Read(ctx, conn, p) },
@@ -238,37 +247,38 @@ func (r *rpc) hosts(ctx context.Context, thread string) (bool, error) {
 func (a *App) Deliver(ctx context.Context, thread, id, content string, live func() bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	a.mu.RLock()
-	shared := a.watching
-	a.mu.RUnlock()
-	var r *rpc
+	r := a.live()
+	hosted := false
 	var err error
-	if shared {
-		r, err = a.connection(ctx, false)
-	} else {
+	if r != nil {
+		hosted, err = r.hosts(ctx, thread)
+		if errors.Is(err, ErrDisconnected) {
+			r = nil
+		} else if err != nil {
+			return false, err
+		}
+	}
+	if r == nil {
 		r, err = a.dial(ctx)
-	}
-	daemon := err == nil
-	if err != nil {
-		if _, statErr := os.Stat(a.socket); !errors.Is(statErr, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
-			return false, err
-		}
-		r, err = stdio(ctx, a.home, a.bin)
+		daemon := err == nil
 		if err != nil {
-			return false, err
+			if _, statErr := os.Stat(a.socket); !errors.Is(statErr, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
+				return false, err
+			}
+			r, err = stdio(ctx, a.home, a.bin)
+			if err != nil {
+				return false, err
+			}
 		}
-	}
-	if !daemon || !shared {
 		defer r.close()
 		if err = r.init(ctx); err != nil {
 			return false, r.withStderr(err)
 		}
-	}
-	hosted := false
-	if daemon {
-		hosted, err = r.hosts(ctx, thread)
-		if err != nil {
-			return false, err
+		if daemon {
+			hosted, err = r.hosts(ctx, thread)
+			if err != nil {
+				return false, err
+			}
 		}
 	}
 	if !live() {
@@ -299,8 +309,9 @@ func (a *App) Status(thread string) string {
 
 var ErrDisconnected = errors.New("app-server disconnected")
 
+// A connectRequest may start the daemon. Only force ignores the wait after a failed start.
 type connectRequest struct {
-	start  bool
+	force  bool
 	result chan connection
 }
 type connection struct {
@@ -308,19 +319,35 @@ type connection struct {
 	err error
 }
 
-func (a *App) connection(ctx context.Context, start bool) (*rpc, error) {
+func (a *App) live() *rpc {
 	a.mu.RLock()
 	r := a.current
 	a.mu.RUnlock()
-	if r != nil {
-		select {
-		case <-r.done:
-			return nil, ErrDisconnected
-		default:
-			return r, nil
-		}
+	if r == nil {
+		return nil
 	}
-	req := connectRequest{start, make(chan connection, 1)}
+	select {
+	case <-r.done:
+		return nil
+	default:
+		return r
+	}
+}
+
+func (a *App) Connected() bool { return a.live() != nil }
+
+// Absent reports that no app-server listens, so Codex holds no thread loaded.
+func (a *App) Absent() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.absent
+}
+
+func (a *App) connection(ctx context.Context, force bool) (*rpc, error) {
+	if r := a.live(); r != nil {
+		return r, nil
+	}
+	req := connectRequest{force, make(chan connection, 1)}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -355,28 +382,17 @@ func (a *App) Changed(thread string) bool {
 	return a.managed[thread]
 }
 
-func (a *App) connect(ctx context.Context, start bool) (*rpc, error) {
+func missing(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func (a *App) connect(ctx context.Context) (*rpc, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	r, err := a.dial(ctx)
-	if err != nil && start && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
-		cmd := exec.CommandContext(ctx, a.bin, "app-server", "daemon", "start") // #nosec G204 G702 -- configured executable with fixed arguments.
-		cmd.Env = append(cmd.Environ(), "CODEX_HOME="+a.home)
-		if err = cmd.Run(); err != nil {
-			return nil, fmt.Errorf("codex app-server daemon start: %w", err)
-		}
-		for {
-			r, err = a.dial(ctx)
-			if err == nil || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED)) {
-				break
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-			}
-		}
-	}
+	a.mu.Lock()
+	a.absent = err != nil && missing(err)
+	a.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -389,15 +405,50 @@ func (a *App) connect(ctx context.Context, start bool) (*rpc, error) {
 	return r, nil
 }
 
+func (a *App) start(ctx context.Context) (*rpc, error) {
+	// A first start copies the CLI, and Codex waits up to 30 seconds for readiness after that.
+	startCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(startCtx, a.bin, "app-server", "daemon", "start") // #nosec G204 G702 -- configured executable with fixed arguments.
+	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+a.home)
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("codex app-server daemon start: %w", err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		r, err := a.connect(ctx)
+		if err == nil || !missing(err) || time.Now().After(deadline) {
+			return r, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+const maxStartWait = time.Minute
+
 // Watch owns the socket. Concurrent callers share the same initialization and reader.
+// It reconnects by itself, but only a caller with work for an agent starts the daemon.
 func (a *App) Watch(ctx context.Context) {
-	a.mu.Lock()
-	a.watching = true
-	a.mu.Unlock()
 	var r *rpc
 	var done <-chan struct{}
+	var next time.Time
+	var wait time.Duration
+	var startErr error
 	retry := time.NewTimer(0)
 	defer retry.Stop()
+	lost := func() {
+		a.mu.Lock()
+		a.current = nil
+		clear(a.status)
+		a.markManaged()
+		a.mu.Unlock()
+		r, done = nil, nil
+		retry.Reset(time.Second)
+	}
 	for {
 		var req connectRequest
 		select {
@@ -408,33 +459,39 @@ func (a *App) Watch(ctx context.Context) {
 			}
 			return
 		case <-done:
-			a.mu.Lock()
-			a.current = nil
-			clear(a.status)
-			a.mu.Unlock()
-			r = nil
-			done = nil
-			retry.Reset(time.Second)
+			lost()
 			continue
 		case req = <-a.requests:
+			if r != nil && a.live() == nil {
+				lost()
+			}
 		case <-retry.C:
 		}
 		var err error
 		if r == nil {
-			a.mu.RLock()
-			start := req.start || len(a.managed) > 0
-			a.mu.RUnlock()
-			r, err = a.connect(ctx, start)
+			r, err = a.connect(ctx)
+			if req.result != nil && missing(err) {
+				if req.force || !time.Now().Before(next) {
+					r, startErr = a.start(ctx)
+					if startErr == nil {
+						err = nil
+					} else {
+						wait = min(max(time.Second, 2*wait), maxStartWait)
+						next = time.Now().Add(wait)
+						slog.Warn("Codex app-server unavailable", "home", a.home, "retry", wait, "error", startErr)
+					}
+				}
+				err = errors.Join(err, startErr)
+			}
 			if err != nil {
 				retry.Reset(time.Second)
 			} else {
 				retry.Stop()
+				next, wait, startErr = time.Time{}, 0, nil
 				done = r.done
 				a.mu.Lock()
 				a.current = r
-				for id := range a.managed {
-					a.managed[id] = true
-				}
+				a.markManaged()
 				a.mu.Unlock()
 				go a.readLoop(ctx, r)
 			}
@@ -442,6 +499,12 @@ func (a *App) Watch(ctx context.Context) {
 		if req.result != nil {
 			req.result <- connection{r, err}
 		}
+	}
+}
+
+func (a *App) markManaged() {
+	for id := range a.managed {
+		a.managed[id] = true
 	}
 }
 
@@ -485,12 +548,12 @@ func (a *App) readLoop(ctx context.Context, r *rpc) {
 		}
 		a.mu.Lock()
 		_, managed := a.managed[id]
-		switch p.Method {
-		case "thread/closed", "thread/status/changed", "turn/completed", "turn/started":
+		switch {
+		case p.Method == "thread/closed" || p.Method == "thread/status/changed" || managed && (p.Method == "turn/completed" || p.Method == "turn/started"):
 			switch {
 			case v.Status.Type == "active" || p.Method == "turn/started":
 				a.status[id] = "busy"
-			case v.Status.Type == "idle" || v.Status.Type == "systemError" || p.Method == "turn/completed":
+			case v.Status.Type == "idle" || managed && v.Status.Type == "systemError" || p.Method == "turn/completed":
 				a.status[id] = "idle"
 			default:
 				delete(a.status, id)
@@ -503,11 +566,11 @@ func (a *App) readLoop(ctx context.Context, r *rpc) {
 		a.mu.Unlock()
 		if len(p.ID) > 0 && string(p.ID) != "null" {
 			writers.Go(func() {
-				sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				if !managed && !a.descendant(sendCtx, r, id) {
+				if !managed && !a.descendant(ctx, r, id) {
 					return
 				}
+				sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
 				refusal := map[string]any{"id": p.ID, "error": map[string]any{"code": -32603, "message": "Request declined"}}
 				if r.send(sendCtx, refusal) != nil {
 					r.close()
@@ -517,14 +580,26 @@ func (a *App) readLoop(ctx context.Context, r *rpc) {
 	}
 }
 
+// descendant repeats a lookup that got no answer, because a request that nobody refuses holds up its turn for good.
 func (a *App) descendant(ctx context.Context, r *rpc, id string) bool {
 	seen := map[string]bool{}
 	for id != "" && !seen[id] {
-		seen[id] = true
 		var res threadResult
-		if r.call(ctx, "thread/read", map[string]string{"threadId": id}, &res) != nil {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := r.call(callCtx, "thread/read", map[string]string{"threadId": id}, &res)
+		cancel()
+		if TemporarilyRefused(err) || errors.Is(err, context.DeadlineExceeded) {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		if err != nil {
 			return false
 		}
+		seen[id] = true
 		id = res.Thread.Parent
 		a.mu.RLock()
 		_, ok := a.managed[id]

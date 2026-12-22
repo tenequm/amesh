@@ -238,8 +238,10 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if s.Codex && b.managedThreadLocked(s.SessionID) {
-		return nil, errors.New("thread already hosted by launch")
+	if s.Codex {
+		if _, managed := b.managedLaunchLocked(s.SessionID); managed {
+			return nil, errors.New("thread already hosted by launch")
+		}
 	}
 	if s.LaunchSession != "" {
 		if a, ok := b.agentLocked(s.MeshKey()); !ok || !a.open() {

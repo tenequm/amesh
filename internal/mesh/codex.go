@@ -85,7 +85,7 @@ func (b *Backend) completedThread(thread string, input [32]byte, answer string) 
 	key := (registry.Session{Codex: true, SessionID: thread}).MeshKey()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.managedThreadLocked(thread) {
+	if _, managed := b.managedLaunchLocked(thread); managed {
 		return
 	}
 	for id, l := range b.links {
