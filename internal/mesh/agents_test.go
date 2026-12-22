@@ -311,7 +311,7 @@ func TestRemoteAgentRequests(t *testing.T) {
 	if err := json.Unmarshal(hubtest.Example(t, "helloResponse"), &hello); err != nil {
 		t.Fatal(err)
 	}
-	hello.Features = append(hello.Features, "spawn")
+	hello.Features = append(hello.Features, "spawn", "spawn-clients")
 	var calls atomic.Int32
 	requests := make(chan contract.SpawnRequest, 8)
 	b, r := fixture(t, map[string]http.HandlerFunc{
@@ -333,7 +333,7 @@ func TestRemoteAgentRequests(t *testing.T) {
 			}
 		},
 		"GET /peer/peers": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, `{"peers":[],"machines":[{"name":"server","status":"online","projects":["app"]}]}`)
+			_, _ = io.WriteString(w, `{"peers":[],"machines":[{"name":"server","status":"online","projects":["app"]},{"name":"codex-host","status":"online","projects":["app"],"clients":["claude","codex"]}]}`)
 		},
 		"POST /peer/stops": func(w http.ResponseWriter, r *http.Request) {
 			var req contract.StopRequest
@@ -360,6 +360,11 @@ func TestRemoteAgentRequests(t *testing.T) {
 		}
 		<-requests
 	}
+	refused := b.SpawnAgent(t.Context(), caller, contract.McpSpawnAgentArguments{Name: "worker", Brief: "review", Machine: new("old"), Project: "app", Client: new("codex")})
+	if !slices.Equal(*refused.Known, []string{"codex-host"}) {
+		t.Fatal(*refused.Known)
+	}
+	<-requests
 	result := launchOn("server")
 	one, two := <-requests, <-requests
 	if one.ID != two.ID || one.Brief != two.Brief || one.From.Session != caller.MeshKey() || !strings.Contains(value(result.Reason), "still starting") {

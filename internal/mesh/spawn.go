@@ -27,6 +27,7 @@ type asking struct {
 	Machine string `json:"machine,omitzero"`
 	Name    string `json:"name,omitzero"`
 	Address string `json:"address,omitzero"`
+	Client  string `json:"client,omitzero"`
 }
 
 func (b *Backend) reportAgent(ctx context.Context, log string, result contract.AgentResult) (bool, error) {
@@ -211,7 +212,9 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 			if h.Body.Error == contract.ErrorCodeMachineNotFound || h.Body.Error == contract.ErrorCodeSpawnUnsupported {
 				_, machines := b.directory(ctx)
 				for _, m := range machines {
-					result.Known = append(result.Known, m.Name)
+					if q.Client == "" || m.Clients != nil && slices.Contains(*m.Clients, contract.SpawnClient(q.Client)) {
+						result.Known = append(result.Known, m.Name)
+					}
 				}
 			}
 			break
@@ -272,6 +275,7 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 		var client *contract.SpawnClient
 		if c := value(in.Client); c != "" && c != "claude" {
 			client = new(contract.SpawnClient(c))
+			q.Client = c
 		}
 		local := machine == b.machineName(conn)
 		var unanswered uint64
