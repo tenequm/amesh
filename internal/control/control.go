@@ -221,7 +221,9 @@ func (d *daemon) resolvePipe(ctx context.Context, pid int) (registry.Session, er
 	for {
 		s, err := d.registry.Resolve(ctx, pid)
 		remaining := time.Until(deadline)
-		if !registry.PendingEntry(err) || pid <= 0 || remaining <= 0 {
+		// A Claude Code session started by agy may not have its registry entry yet.
+		pending := registry.PendingEntry(err) || err == nil && s.Agy && pid != s.PID && !d.registry.Child(pid, s.PID)
+		if !pending || pid <= 0 || remaining <= 0 {
 			return s, err
 		}
 		select {
@@ -283,7 +285,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var handle io.Closer
-	if parent == "" && (codex == nil || s.Codex) && (!s.Agy || s.SessionID != "" || s.T3ThreadID != "") {
+	if parent == "" && (codex == nil || s.Codex) && (!s.Agy || s.T3ThreadID != "" || s.SessionID != "" && s.Entrypoint != registry.T3Entrypoint) {
 		handle, err = d.mesh.Connect(r.Context(), s)
 	} else if parent != "" {
 		handle, err = d.lane.Connect(r.Context(), s, parent)
@@ -293,9 +295,11 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var bindMu sync.Mutex
+	closed := false
 	defer func() {
 		bindMu.Lock()
 		defer bindMu.Unlock()
+		closed = true
 		if handle != nil {
 			_ = handle.Close()
 		}
@@ -335,6 +339,14 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			current.T3ThreadID = thread
 			bindMu.Lock()
 			defer bindMu.Unlock()
+			if closed {
+				return nil
+			}
+			// The mesh drops a member while its directory is excluded, or when a second process that had the conversation exits.
+			if handle != nil && !d.mesh.IsMember(key) {
+				_ = handle.Close()
+				handle = nil
+			}
 			return bind(ctx, current)
 		}
 	}

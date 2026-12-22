@@ -162,9 +162,9 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 	d := relay.Delivery{Inbox: s.SocketPath, Session: n.session, Log: conn.Log, Message: msg, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond}
 	if s.Threaded() || idleT3(s) {
 		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, e := b.writeThread(ctx, s, d); return e })
-		if err != nil && idleT3(s) && ctx.Err() == nil {
+		if err != nil && (idleT3(s) || s.Agy) && ctx.Err() == nil {
 			// A notice needs no reply, and an unacknowledged one would replay and stall the event stream until the thread can take it.
-			slog.Info("T3 notice not queued", "session", n.session, "error", err)
+			slog.Info("notice not queued", "session", n.session, "error", err)
 			return nil
 		}
 		return err

@@ -139,10 +139,7 @@ func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay
 		return false, err
 	}
 	kind := "message"
-	if idleT3(s) {
-		kind = state.ThreadMessage
-	}
-	if s.Agy {
+	if idleT3(s) || s.Agy {
 		kind = state.ThreadMessage
 	}
 	if d.Notice {

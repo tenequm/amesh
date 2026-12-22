@@ -35,7 +35,7 @@ func (d *daemon) hook(w http.ResponseWriter, r *http.Request) {
 	pid, _ := r.Context().Value(peerPID{}).(int)
 	session, err := d.registry.Resolve(r.Context(), pid)
 	if err != nil {
-		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code session.")
+		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code or agy session.")
 		return
 	}
 	if session.Agy {
@@ -82,10 +82,11 @@ func (d *daemon) agyHook(w http.ResponseWriter, r *http.Request, s registry.Sess
 		status = "idle"
 	}
 	c := registry.AgyConversation{ID: h.Conversation, Root: h.Root, Artifacts: h.Artifacts, CWD: h.CWD}
+	pid := s.PID
 	s, err = d.registry.AgyHook(r.Context(), s.Key, c, status)
 	if err != nil || d.meshExcluded(s) {
 		if err != nil && !errors.Is(err, registry.ErrAgySubagent) {
-			slog.Warn("agy hook ignored", "pid", s.PID, "error", err)
+			slog.Warn("agy hook ignored", "pid", pid, "error", err)
 		}
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -108,27 +109,34 @@ func (d *daemon) agyHook(w http.ResponseWriter, r *http.Request, s registry.Sess
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	texts, err := d.mesh.TakeHeld(s)
-	if err != nil {
-		slog.Warn("waiting agy messages not read", "pid", s.PID, "error", err)
-	}
-	if len(texts) == 0 {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
-	var out any
-	if h.Event == "Stop" {
-		_, _ = d.registry.AgyHook(r.Context(), s.Key, c, "busy")
-		out = agyContinue{Decision: "continue", Reason: strings.Join(texts, "\n\n")}
-	} else {
-		steps := make([]agySystemMessage, len(texts))
-		for i, text := range texts {
-			steps[i].SystemMessage.SystemMessage = text
+	written := false
+	err = d.mesh.DeliverHeld(s, func(texts []string) error {
+		written = true
+		var out any
+		if h.Event == "Stop" {
+			_, _ = d.registry.AgyHook(r.Context(), s.Key, c, "busy")
+			out = agyContinue{Decision: "continue", Reason: strings.Join(texts, "\n\n")}
+		} else {
+			steps := make([]agySystemMessage, len(texts))
+			for i, text := range texts {
+				steps[i].SystemMessage.SystemMessage = text
+			}
+			out = agyInjection{InjectSteps: steps}
 		}
-		out = agyInjection{InjectSteps: steps}
+		w.Header().Set("Content-Type", "application/json")
+		// Only a flush shows that the hook process is gone, for example after agy's timeout.
+		e := errors.Join(json.NewEncoder(w).Encode(out), http.NewResponseController(w).Flush())
+		if e != nil {
+			_, _ = d.registry.AgyHook(context.WithoutCancel(r.Context()), s.Key, c, status)
+		}
+		return e
+	})
+	if err != nil {
+		slog.Warn("waiting agy messages not delivered", "pid", s.PID, "error", err)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	if !written {
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Session) {

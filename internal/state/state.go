@@ -500,6 +500,22 @@ func (s *Store) TakeHeld(key string) ([]Held, error) {
 	return slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return h.Expires <= now }), nil
 }
 
+// PutBack returns messages from TakeHeld that did not reach their session.
+func (s *Store) PutBack(key string, held []Held) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return err
+	}
+	next := s.data
+	next.Held = maps.Clone(next.Held)
+	if next.Held == nil {
+		next.Held = make(map[string][]Held)
+	}
+	next.Held[key] = slices.Concat(held, next.Held[key])
+	return s.persist(next)
+}
+
 // HeldSince returns when the oldest unexpired message of each session arrived.
 func (s *Store) HeldSince() map[string]time.Time {
 	s.mu.Lock()

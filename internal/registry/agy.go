@@ -87,7 +87,11 @@ func (r *Registry) agyAt(ctx context.Context, key Key) *agyProcess {
 	// Only T3 Code threads run without the hooks that name the conversation, so their open database names it.
 	if (p.cwd == "" || p.t3 && p.id == "") && time.Since(p.probed) >= codexRecheck {
 		p.probed = time.Now()
-		if files, err := processFiles(ctx, key.PID, nil); err == nil {
+		files, err := processFiles(ctx, key.PID, nil)
+		if err != nil {
+			// A pipe is refused until the directory is known, so a failed probe must not use up the client's retries.
+			p.probed = p.probed.Add(probeTimeout - codexRecheck)
+		} else {
 			if p.cwd == "" {
 				p.cwd = files.cwd
 			}
@@ -107,6 +111,10 @@ func (r *Registry) agySession(ctx context.Context, key Key) (Session, bool) {
 	if p == nil {
 		return Session{}, false
 	}
+	return p.session(key), true
+}
+
+func (p *agyProcess) session(key Key) Session {
 	p.readTranscript()
 	s := Session{
 		Key: key, Agy: true, AgyExe: p.exe, AgyData: p.dataDir, SessionID: p.id, CWD: p.cwd, Project: project(p.cwd), HumanTurn: p.human,
@@ -122,7 +130,7 @@ func (r *Registry) agySession(ctx context.Context, key Key) (Session, bool) {
 	if s.Name == "" {
 		s.Name = filepath.Base(s.CWD) + "-" + p.id[max(0, len(p.id)-8):]
 	}
-	return s, true
+	return s
 }
 
 func agyTitle(dataDir, id string) string {
@@ -155,7 +163,7 @@ func (p *agyProcess) adopt(id, dataDir string) {
 	}
 }
 
-// AgyHook records the conversation whose turn runs in the agy process above pid.
+// AgyHook records the conversation whose turn runs in the agy process.
 func (r *Registry) AgyHook(ctx context.Context, key Key, c AgyConversation, status string) (Session, error) {
 	dataDir, err := c.dataDir()
 	if err != nil {
@@ -165,9 +173,9 @@ func (r *Registry) AgyHook(ctx context.Context, key Key, c AgyConversation, stat
 		return Session{}, errAgyShared
 	}
 	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
 	p := r.agyAt(ctx, key)
 	if p == nil {
-		r.agyMu.Unlock()
 		return Session{}, os.ErrNotExist
 	}
 	p.adopt(c.ID, dataDir)
@@ -175,9 +183,7 @@ func (r *Registry) AgyHook(ctx context.Context, key Key, c AgyConversation, stat
 	if filepath.IsAbs(c.CWD) {
 		p.cwd = c.CWD
 	}
-	r.agyMu.Unlock()
-	s, _ := r.agySession(ctx, key)
-	return s, nil
+	return p.session(key), nil
 }
 
 // AgyCall checks the conversation of a tool call. A T3 Code thread has no hooks, so there the call also names it.
@@ -187,6 +193,7 @@ func (r *Registry) AgyCall(ctx context.Context, key Key, c AgyConversation) (Ses
 		return Session{}, err
 	}
 	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
 	p := r.agyAt(ctx, key)
 	switch {
 	case p == nil:
@@ -200,12 +207,10 @@ func (r *Registry) AgyCall(ctx context.Context, key Key, c AgyConversation) (Ses
 	case p.id != c.ID:
 		err = errors.New("another conversation is active in this agy process")
 	}
-	r.agyMu.Unlock()
 	if err != nil {
 		return Session{}, err
 	}
-	s, _ := r.agySession(ctx, key)
-	return s, nil
+	return p.session(key), nil
 }
 
 // AdoptAgy restores a conversation that a previous daemon learned from the hooks of a process that still runs.

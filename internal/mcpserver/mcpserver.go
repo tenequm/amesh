@@ -53,8 +53,8 @@ type MeshBackend interface {
 	// IsMember includes restored sessions whose pipes have not reconnected.
 	IsMember(key registry.Key) bool
 	HumanTurn(ctx context.Context, session registry.Session) error
-	// TakeHeld returns the messages that wait for an agy session's hook.
-	TakeHeld(session registry.Session) ([]string, error)
+	// DeliverHeld passes the messages that wait for an agy session's hook to write, and keeps them when it fails.
+	DeliverHeld(session registry.Session, write func([]string) error) error
 	ListPeers(ctx context.Context, session registry.Session, filter string) (Directory, error)
 	SendMessage(ctx context.Context, session registry.Session, args SendArgs) (SendResult, error)
 }

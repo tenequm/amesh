@@ -48,7 +48,7 @@ func (b *Backend) IsMember(key registry.Key) bool {
 		return true
 	}
 	for _, m := range b.members {
-		if m.hosted && m.session.T3ThreadID != "" && m.session.Key == key && m.idleSince.IsZero() {
+		if m.hosted && m.session.Key == key && m.idleSince.IsZero() {
 			return true
 		}
 	}
@@ -117,9 +117,16 @@ func (b *Backend) restore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	conversations := map[registry.Key]int{}
 	for _, row := range saved {
 		if row.Agy.ID != "" {
-			b.sessions.AdoptAgy(ctx, registry.Key{PID: row.PID, ProcStart: row.ProcStart}, row.Agy.ID, row.Agy.DataDir, row.Agy.CWD)
+			conversations[registry.Key{PID: row.PID, ProcStart: row.ProcStart}]++
+		}
+	}
+	for _, row := range saved {
+		// A conversation that the process left keeps its row until the hub ends it. Then only the next hook can name the current one.
+		if key := (registry.Key{PID: row.PID, ProcStart: row.ProcStart}); row.Agy.ID != "" && conversations[key] == 1 {
+			b.sessions.AdoptAgy(ctx, key, row.Agy.ID, row.Agy.DataDir, row.Agy.CWD)
 		}
 	}
 	live, err := b.sessions.Snapshot(ctx)
@@ -140,7 +147,8 @@ func (b *Backend) restore(ctx context.Context) error {
 			s = registry.Session{Key: key, Codex: true, SessionID: row.ThreadID}
 			ok = false
 		}
-		if row.Agy.ID != "" && !ok {
+		if row.Agy.ID != "" && (!ok || s.SessionID != row.Agy.ID) {
+			ok = false
 			s = registry.Session{Agy: true, SessionID: row.Agy.ID, AgyData: row.Agy.DataDir, CWD: row.Agy.CWD}
 		}
 		if !ok {
@@ -206,8 +214,9 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
-	if s.T3ThreadID != "" && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
+	if s.T3ThreadID != "" && !s.Agy && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
 		// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
+		// Only T3 Code starts agy with a thread's arguments, so there the newest process takes it.
 		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
 			s.T3ThreadID = ""
 			key = s.MeshKey()
@@ -412,6 +421,9 @@ func (b *Backend) reconcile(ctx context.Context) error {
 			continue
 		}
 		m := obs.member
+		if m.session.Agy && !m.hosted {
+			_ = b.unbind(key)
+		}
 		changed = changed || obs.heartbeat
 		if local {
 			continue

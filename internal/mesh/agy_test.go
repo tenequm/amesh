@@ -1,7 +1,9 @@
 package mesh
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -65,6 +67,12 @@ func connect(t *testing.T, b *Backend, s registry.Session) {
 	t.Cleanup(func() { handle.Close() })
 }
 
+func deliver(b *Backend, s registry.Session) ([]string, error) {
+	var texts []string
+	err := b.DeliverHeld(s, func(held []string) error { texts = held; return nil })
+	return texts, err
+}
+
 func localOnly(b *Backend) {
 	cfg := b.cfg
 	cfg.HubURL = ""
@@ -97,11 +105,11 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	if err != nil || !strings.HasPrefix(string(raw), "localhost:4400|secret|agentapi|send-message|--title=amesh|"+s.SessionID+"|") || strings.Contains(string(raw), "private question") {
 		t.Fatal("wake", string(raw), err)
 	}
-	texts, err := b.TakeHeld(s)
+	texts, err := deliver(b, s)
 	if err != nil || len(texts) != 1 || !strings.Contains(texts[0], "private question") || !strings.HasSuffix(texts[0], `and reply_to="`+value(res.ID)+`".)`) {
 		t.Fatal(texts, err)
 	}
-	if texts, err = b.TakeHeld(s); err != nil || len(texts) != 0 {
+	if texts, err = deliver(b, s); err != nil || len(texts) != 0 {
 		t.Fatal("delivered twice", texts, err)
 	}
 	res, err = b.SendMessage(t.Context(), s, mcpserver.SendArgs{To: dir.You.Name, Message: "answer", ReplyTo: res.ID})
@@ -123,7 +131,7 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	if err = b.store.Hold(s.MeshKey()+"x", state.Held{ID: "x", At: 1, Expires: time.Now().Add(time.Hour).UnixNano()}); err != nil {
 		t.Fatal(err)
 	}
-	if texts, err = b.TakeHeld(s); err != nil || len(texts) != 1 {
+	if texts, err = deliver(b, s); err != nil || len(texts) != 1 {
 		t.Fatal(texts, err)
 	}
 	if err = b.store.Hold(s.MeshKey(), state.Held{ID: "old", Text: "old", At: time.Now().Add(-agyWakeRetry).UnixNano(), Expires: time.Now().Add(time.Hour).UnixNano()}); err != nil {
@@ -132,7 +140,103 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	b.wakeHeldAgy(t.Context())
 	b.wakeHeldAgy(t.Context())
 	if wakes(t, log) != 2 {
-		t.Fatal("a stuck message must wake its session once per interval")
+		t.Fatal("a stuck message must wake its busy session once")
+	}
+}
+
+func TestAgyWakesAreBounded(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	localOnly(b)
+	s, log := agySession(t, agyAccepted)
+	*r = testRegistry{s}
+	connect(t, b, s)
+	for i := range 3 {
+		if _, err := b.holdAgy(t.Context(), s, fmt.Sprint(i), "text"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if wakes(t, log) != 1 {
+		t.Fatal("one wake delivers every message of a burst", wakes(t, log))
+	}
+	key := s.MeshKey()
+	refused := errors.New("hook gone")
+	if err := b.DeliverHeld(s, func([]string) error { return refused }); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	if texts, err := deliver(b, s); err != nil || len(texts) != 3 {
+		t.Fatal("an undelivered message must stay", texts, err)
+	}
+	now := time.Now()
+	if err := b.store.Hold(key, state.Held{ID: "old", At: now.Add(-time.Hour).UnixNano(), Expires: now.Add(time.Hour).UnixNano()}); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		status string
+		last   time.Duration
+		want   int
+	}{{"idle", 5 * time.Minute, 1}, {"busy", 50 * time.Minute, 1}, {"idle", 31 * time.Minute, 2}} {
+		(*r)[0].Status = step.status
+		b.agyWakes[key] = now.Add(-step.last)
+		b.wakeHeldAgy(t.Context())
+		if got := wakes(t, log); got != step.want {
+			t.Fatal(step, got)
+		}
+	}
+}
+
+type adoptions struct {
+	*testRegistry
+	ids []string
+}
+
+func (a *adoptions) AdoptAgy(_ context.Context, _ registry.Key, id, _, _ string) {
+	a.ids = append(a.ids, id)
+}
+
+func TestAgyRestoreWithReplacedConversation(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	old, _ := agySession(t, agyAccepted)
+	current := old
+	current.SessionID = uuid.NewString()
+	connect(t, b, old)
+	connect(t, b, current)
+	*r = testRegistry{current}
+	recorded := &adoptions{testRegistry: r}
+	b.sessions = recorded
+	b.members = map[string]member{}
+	if err := b.restore(t.Context()); err != nil {
+		t.Fatal("the daemon cannot start", err)
+	}
+	if len(recorded.ids) != 0 || b.members[old.MeshKey()].hosted || !b.members[current.MeshKey()].hosted {
+		t.Fatal("only the running conversation is hosted, and none is guessed", recorded.ids)
+	}
+}
+
+func TestAgyRejoinsAfterSecondProcess(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	localOnly(b)
+	first, _ := agySession(t, agyAccepted)
+	second := first
+	second.PID++
+	*r = testRegistry{first, second}
+	connect(t, b, first)
+	if !b.IsMember(first.Key) {
+		t.Fatal("not a member")
+	}
+	connect(t, b, second)
+	if b.IsMember(first.Key) || !b.IsMember(second.Key) {
+		t.Fatal("the newest process has the conversation")
+	}
+	*r = testRegistry{first}
+	if err := b.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, hosted := b.member(first.MeshKey()); hosted {
+		t.Fatal("the exited process is still a member")
+	}
+	connect(t, b, first)
+	if !b.IsMember(first.Key) {
+		t.Fatal("the surviving process cannot rejoin")
 	}
 }
 
@@ -153,7 +257,7 @@ func TestAgyWakeFailureKeepsMessage(t *testing.T) {
 			if err != nil || !res.Accepted || !strings.HasPrefix(value(res.Note), "Queued") {
 				t.Fatal(res, err)
 			}
-			if texts, e := b.TakeHeld(s); e != nil || len(texts) != 1 {
+			if texts, e := deliver(b, s); e != nil || len(texts) != 1 {
 				t.Fatal(texts, e)
 			}
 		})
@@ -235,6 +339,15 @@ func TestAgyT3Thread(t *testing.T) {
 	if raw, e := os.ReadFile(filepath.Join(dir, "sent")); e != nil || !strings.Contains(string(raw), "to the thread") || wakes(t, log) != 0 {
 		t.Fatal("a T3 thread is only reached through T3 Code", string(raw), e)
 	}
+	replacement := thread
+	replacement.PID++
+	*r = append(*r, replacement)
+	connect(t, b, replacement)
+	if len(b.members) != 1 || !b.IsMember(replacement.Key) {
+		t.Fatal("a new T3 process must take the thread", b.members)
+	}
+	*r = testRegistry{s}
+	connect(t, b, thread)
 	pair := [2]string{"other", thread.MeshKey()}
 	b.localHops[pair] = 5
 	(*r)[0].HumanTurn = "2026-01-01T00:00:00Z/000000001"
@@ -289,7 +402,15 @@ func TestAgyHubDelivery(t *testing.T) {
 	if rep := <-reports; rep.State != string(contract.DeliveryStateAccepted) {
 		t.Fatal(rep)
 	}
-	if texts, err := b.TakeHeld(s); err != nil || len(texts) != 1 || !strings.Contains(texts[0], `reply_to="pe_one"`) || wakes(t, log) != 1 {
+	if texts, err := deliver(b, s); err != nil || len(texts) != 1 || !strings.Contains(texts[0], `reply_to="pe_one"`) || wakes(t, log) != 1 {
 		t.Fatal("a replayed event must not deliver twice", texts, err)
+	}
+	for i := 0; ; i++ {
+		if err := b.store.Hold(s.MeshKey(), state.Held{ID: fmt.Sprint(i), At: 1, Expires: time.Now().Add(time.Hour).UnixNano()}); err != nil {
+			break
+		}
+	}
+	if err := b.writeNotice(t.Context(), conn, notice{seq: 9, session: s.MeshKey(), source: "9", kind: "limit", cause: "limit", endpoint: "pe_one", peer: "atlas", detail: "paused"}); err != nil {
+		t.Fatal("a notice that cannot be stored must not stop the event stream", err)
 	}
 }

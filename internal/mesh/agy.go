@@ -37,11 +37,19 @@ func (b *Backend) holdAgy(ctx context.Context, s registry.Session, id, content s
 	return !b.wakeAgy(ctx, current), nil
 }
 
-// wakeAgy reports whether agy accepted the wake. The text carries no message, because this agy command is
+// wakeAgy reports whether agy accepted a wake sent now. The text carries no message, because this agy command is
 // internal and may change, while the hooks that deliver the message are documented.
 func (b *Backend) wakeAgy(ctx context.Context, s registry.Session) bool {
 	key := s.MeshKey()
 	b.mu.Lock()
+	since, held := b.store.HeldSince()[key]
+	last := b.agyWakes[key]
+	// One wake delivers every held message, and a wake that delivers none still costs a model turn.
+	// So a busy session gets one, and the retries of an idle one back off.
+	if !held || last.After(since) && (s.Status != "idle" || time.Since(last) < max(agyWakeRetry, last.Sub(since))) {
+		b.mu.Unlock()
+		return false
+	}
 	b.agyWakes[key] = time.Now()
 	b.mu.Unlock()
 	err := sendAgyWake(ctx, s)
@@ -85,28 +93,34 @@ func sendAgyWake(ctx context.Context, s registry.Session) error {
 // wakeHeldAgy covers a turn that ended without a Stop hook, a failed wake and a daemon restart.
 func (b *Backend) wakeHeldAgy(ctx context.Context) {
 	for key, since := range b.store.HeldSince() {
-		s, live, err := b.targetSession(ctx, key)
-		if err != nil || !live || !s.Agy {
+		if time.Since(since) < agyWakeRetry {
 			continue
 		}
-		b.mu.RLock()
-		last := b.agyWakes[key]
-		b.mu.RUnlock()
-		if time.Since(since) >= agyWakeRetry && time.Since(last) >= agyWakeRetry {
+		if s, live, err := b.targetSession(ctx, key); err == nil && live && s.Agy {
 			b.wakeAgy(ctx, s)
 		}
 	}
 }
 
-// TakeHeld returns the messages waiting for an agy session and forgets them.
-func (b *Backend) TakeHeld(s registry.Session) ([]string, error) {
+// DeliverHeld passes the messages waiting for an agy session to write, and keeps them when it fails.
+func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) error {
 	if b.store == nil || !b.eligible(s) {
-		return nil, os.ErrNotExist
+		return os.ErrNotExist
 	}
-	held, err := b.store.TakeHeld(s.MeshKey())
-	texts := make([]string, 0, len(held))
-	for _, m := range held {
-		texts = append(texts, m.Text)
+	key := s.MeshKey()
+	held, err := b.store.TakeHeld(key)
+	if err != nil || len(held) == 0 {
+		return err
 	}
-	return texts, err
+	texts := make([]string, len(held))
+	for i, m := range held {
+		texts[i] = m.Text
+	}
+	if err = write(texts); err != nil {
+		return errors.Join(err, b.store.PutBack(key, held))
+	}
+	b.mu.Lock()
+	delete(b.agyWakes, key)
+	b.mu.Unlock()
+	return nil
 }

@@ -152,6 +152,12 @@ func (r *Registry) Nested(ctx context.Context, pid int) (bool, error) {
 	return err == nil, err
 }
 
+// Child reports whether parent started pid directly.
+func (r *Registry) Child(pid, parent int) bool {
+	actual, _, err := r.lookup(pid)
+	return err == nil && actual == parent
+}
+
 var (
 	errNoSession        = fmt.Errorf("no live Claude session for caller: %w", os.ErrNotExist)
 	ErrEntryUnavailable = errors.New("session registry entry unavailable")
