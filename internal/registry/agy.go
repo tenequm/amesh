@@ -48,13 +48,13 @@ func (c AgyConversation) dataDir() (string, error) {
 }
 
 type agyProcess struct {
-	exe, cwd, id, dataDir string
-	t3, headless          bool
-	hookStatus            string
-	opened, nextProbe     time.Time
-	probeFailed           bool
-	offset                int64
-	rowStatus, human      string
+	exe, cwd, id, dataDir  string
+	t3, headless, launched bool
+	hookStatus             string
+	opened, nextProbe      time.Time
+	probeFailed            bool
+	offset                 int64
+	rowStatus, human       string
 }
 
 // isAgy also accepts the name that T3 Code and the ACP registry give their own copy, which only runs as an ACP server.
@@ -155,7 +155,7 @@ func (p *agyProcess) session(key Key) Session {
 }
 
 func agyTitle(dataDir, id string) string {
-	if id == "" {
+	if id == "" || dataDir == "" {
 		return ""
 	}
 	root, err := os.OpenRoot(dataDir)
@@ -199,6 +199,9 @@ func (r *Registry) AgyHook(key Key, c AgyConversation, status contract.PeerStatu
 	if p == nil {
 		return Session{}, os.ErrNotExist
 	}
+	if p.launched && p.id != c.ID {
+		return Session{}, errAgyLayout
+	}
 	p.adopt(c.ID, dataDir)
 	p.hookStatus = string(status)
 	if filepath.IsAbs(c.CWD) {
@@ -228,6 +231,10 @@ func (r *Registry) AgyCall(key Key, c AgyConversation) (Session, error) {
 	switch {
 	case p == nil:
 		err = os.ErrNotExist
+	case p.launched:
+		if _, start, e := r.lookup(key.PID); e != nil || start != key.ProcStart || p.id != c.ID {
+			return Session{}, os.ErrNotExist
+		}
 	case p.t3:
 		p.adopt(c.ID, dataDir)
 	case agyShared(dataDir, key.PID):
@@ -241,6 +248,16 @@ func (r *Registry) AgyCall(key Key, c AgyConversation) (Session, error) {
 		return Session{}, err
 	}
 	return p.session(key), nil
+}
+
+// TrackAgy binds the daemon's own child even when its configured executable has a different name.
+func (r *Registry) TrackAgy(key Key, id, cwd string) {
+	if _, start, err := r.lookup(key.PID); err != nil || start != key.ProcStart {
+		return
+	}
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	r.agy[key] = &agyProcess{id: id, cwd: cwd, launched: true, headless: true, opened: time.Now()}
 }
 
 // AdoptAgy restores a conversation that a previous daemon learned from the hooks of a process that still runs.
@@ -375,7 +392,7 @@ type agyRow struct {
 
 // readTranscript takes new rows for the latest human turn and, until a hook reports it, the status.
 func (p *agyProcess) readTranscript() {
-	if p.id == "" {
+	if p.id == "" || p.dataDir == "" {
 		return
 	}
 	root, err := os.OpenRoot(filepath.Join(p.dataDir, "brain", p.id))

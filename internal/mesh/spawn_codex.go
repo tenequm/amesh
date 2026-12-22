@@ -11,15 +11,10 @@ import (
 	"time"
 
 	"github.com/tenequm/amesh/internal/codex"
-	"github.com/tenequm/amesh/internal/hub"
+
 	"github.com/tenequm/amesh/internal/registry"
 	"github.com/tenequm/amesh/internal/relay"
-	"github.com/tenequm/amesh/internal/state"
 )
-
-type codexRecord struct {
-	Agent *launch `json:"codex"`
-}
 
 const (
 	interruptGrace = 30 * time.Second
@@ -95,53 +90,6 @@ func (b *Backend) codexChanged(a launch) bool {
 	return app.Changed(a.Session.SessionID) && (app.Connected() || a.ActiveTurn != "" || len(a.Unseen) > 0) || !a.Interrupted.IsZero()
 }
 
-func (b *Backend) countsTowardLimit(a launch) bool {
-	if a.codex() {
-		app := b.app(a)
-		return a.State == "launching" || a.active() && a.Loaded && !a.Removed && (app == nil || !app.Absent())
-	}
-	return a.active() && a.State != "idle"
-}
-
-// awaitLauncher reports that a missing launcher may still return: its pipe reconnects after amesh or Codex restarts.
-func (b *Backend) awaitLauncher(a launch) bool {
-	if !a.codex() || !a.open() {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.away[a.ID].IsZero() {
-		b.away[a.ID] = time.Now()
-	}
-	if b.launcherAwayLocked(a) {
-		return true
-	}
-	delete(b.away, a.ID)
-	slog.Warn("agent answer dropped, its launcher did not return", "id", a.ID)
-	return false
-}
-
-func (b *Backend) launcherAwayLocked(a launch) bool {
-	since := b.away[a.ID]
-	return !since.IsZero() && time.Since(since) < launcherGrace && a.open() && !b.members[a.Local].hosted
-}
-
-func (b *Backend) hostCodexLocked(a launch) {
-	s := a.Session
-	s.Status = "idle"
-	m := member{session: s, address: a.Address, last: a.Last, hosted: b.eligible(s)}
-	if _, halt := b.client.Connection(); errors.Is(halt, hub.ErrNoHub) {
-		if m.address == "" {
-			m.address = b.localAddress(s)
-		}
-	} else if a.State == "launching" {
-		m.address = ""
-		m.dirty = true
-	}
-	b.members[s.MeshKey()] = m
-	b.changed()
-}
-
 func (c codexAgent) config(a launch) codex.Launch {
 	return codex.Launch{ID: a.ID, Socket: c.cfg.SocketPath, Folder: a.Folder, Model: a.Model, Note: fmt.Sprintf(launchNote, a.Launcher.Name)}
 }
@@ -196,7 +144,7 @@ func (c codexAgent) startAndFind(ctx context.Context, a launch) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.hostCodexLocked(a)
+	c.hostThreadLocked(a)
 	return nil
 }
 
@@ -249,17 +197,6 @@ func (c codexAgent) wakeAgent(ctx context.Context, a launch) error {
 		return err
 	}
 	return c.setStatus(a.ID, true, c.server.Status(a.Session.SessionID) == "busy", a.ActiveTurn)
-}
-
-func (c codexAgent) delivered(d relay.Delivery) error {
-	kind := state.ThreadMessage
-	if d.Notice {
-		kind = "notice"
-	}
-	if _, err := c.store.BeginWrite(d.Log, d.ID, d.Session, time.Now().Add(relay.Retention), kind); err != nil {
-		return err
-	}
-	return c.store.MarkWritten(d.Log, d.ID)
 }
 
 func (c codexAgent) writeAgent(ctx context.Context, id string, d relay.Delivery) error {

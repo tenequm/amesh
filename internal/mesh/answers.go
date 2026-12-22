@@ -55,7 +55,7 @@ func (a *launch) rememberAnswer(id string) {
 func (b *Backend) AgentStop(ctx context.Context, id string, s registry.Session, text string, tasks, failure bool) error {
 	s = b.boundSession(s)
 	a, ok := b.agent(s.MeshKey())
-	if !ok || a.codex() || s.LaunchSession == "" || a.Session.Key != s.Key || !a.open() {
+	if !ok || a.threaded() || s.LaunchSession == "" || a.Session.Key != s.Key || !a.open() {
 		return nil
 	}
 	if failure {

@@ -20,7 +20,15 @@ import (
 	"github.com/tenequm/amesh/internal/registry"
 )
 
+func unsupportedHub(client string) string {
+	if client == "agy" {
+		return "The hub does not support launching Antigravity agents."
+	}
+	return "The hub does not support launching Codex agents."
+}
+
 type asking struct {
+	Client  string `json:"client,omitzero"`
 	ID      string `json:"id"`
 	At      int64  `json:"at"`
 	Session string `json:"session,omitzero"`
@@ -197,7 +205,7 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 			break
 		} else if errors.Is(err, hub.ErrSpawnClients) {
 			if !possible {
-				result = failed("The hub does not support launching Codex agents.")
+				result = failed(unsupportedHub(q.Client))
 			}
 			break
 		} else if errors.Is(err, hub.ErrNoHello) {
@@ -255,13 +263,13 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	conn, _ := b.client.Connection()
 	caller, ok := b.member(s.MeshKey())
 	machine := cmp.Or(value(in.Machine), b.machineName(conn))
-	q := asking{ID: uuid.NewString(), Session: s.MeshKey(), Machine: machine, Name: in.Name}
+	q := asking{ID: uuid.NewString(), Session: s.MeshKey(), Machine: machine, Name: in.Name, Client: value(in.Client)}
 	var result contract.AgentResult
 	switch text := strings.TrimSpace(in.Brief); {
 	case !ok:
 		result = failed("This session cannot launch agents.")
-	case value(in.Client) == "codex" && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
-		result = failed("The hub does not support launching Codex agents.")
+	case (q.Client == "codex" || q.Client == "agy") && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
+		result = failed(unsupportedHub(q.Client))
 	case text == "":
 		result = failed("Enter a brief.")
 	case strings.HasPrefix(text, "/"):

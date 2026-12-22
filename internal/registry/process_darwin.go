@@ -46,3 +46,17 @@ func command(pid int) (string, []string, error) {
 	}
 	return string(exe), args, nil
 }
+
+func ProcessGroup(id int) ([]Key, error) {
+	infos, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", id)
+	if err != nil {
+		return nil, err
+	}
+	var members []Key
+	for _, p := range infos {
+		if int(p.Eproc.Pgid) == id {
+			members = append(members, Key{PID: int(p.Proc.P_pid), ProcStart: darwinStart(p.Proc.P_starttime.Sec)})
+		}
+	}
+	return members, nil
+}

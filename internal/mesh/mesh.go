@@ -32,6 +32,7 @@ type Backend struct {
 	waiting   map[string]chan contract.AgentResult
 
 	threads          map[string]threadDelivery
+	trackAgy         func(registry.Key, string, string)
 	agyWakes         map[string]agyWake
 	delivering       map[string]bool
 	wakes            sync.WaitGroup
@@ -87,6 +88,7 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 		members: make(map[string]member), localHops: make(map[[2]string]int64), wake: make(chan struct{}, 1),
 	}
 	if sessions != nil {
+		b.trackAgy = sessions.TrackAgy
 		sessions.CodexStatus = func(home, thread string) string {
 			if app := apps[home]; app != nil {
 				return app.Status(thread)

@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 func process(pid int) (int, string, error) {
@@ -34,4 +35,25 @@ func command(pid int) (string, []string, error) {
 	args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 	// An updated agy leaves its running executable deleted, with the new one at the same path.
 	return strings.TrimSuffix(exe, " (deleted)"), args[1:], nil
+}
+
+func ProcessGroup(id int) ([]Key, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var members []Key
+	for _, entry := range entries {
+		pid, e := strconv.Atoi(entry.Name())
+		if e != nil {
+			continue
+		}
+		group, e := syscall.Getpgid(pid)
+		if e == nil && group == id {
+			if start, lookupErr := ProcessStart(pid); lookupErr == nil {
+				members = append(members, Key{PID: pid, ProcStart: start})
+			}
+		}
+	}
+	return members, nil
 }

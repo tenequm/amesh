@@ -282,7 +282,7 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != "" || s.Codex), err
+	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != "" || s.Threaded()), err
 }
 
 func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
@@ -292,7 +292,7 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 	if !ok {
 		return registry.Session{}, false, nil
 	}
-	if m.session.Codex && m.session.LaunchSession != "" {
+	if m.session.Threaded() && m.session.LaunchSession != "" {
 		return m.session, true, nil
 	}
 	s, err := b.sessions.Resolve(ctx, m.session.PID)

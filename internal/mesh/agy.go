@@ -31,7 +31,21 @@ type agyWake struct {
 
 // holdAgy keeps a message until the session's next hook takes it, and wakes the session when it is idle.
 func (b *Backend) holdAgy(ctx context.Context, s registry.Session, id, content string) (bool, error) {
-	key := s.MeshKey()
+	return b.holdAgyDelivery(ctx, s, relay.Delivery{ID: id}, content)
+}
+
+func (b *Backend) holdAgyDelivery(ctx context.Context, s registry.Session, d relay.Delivery, content string) (bool, error) {
+	key, id := s.MeshKey(), d.ID
+	if s.LaunchSession != "" {
+		// Keep the full delivery until a hook or stdin takes it, so a close can still report it dropped.
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		a, ok := b.agentLocked(key)
+		if !ok || !a.open() {
+			return false, os.ErrNotExist
+		}
+		return b.holdAgentLocked(a, d)
+	}
 	if err := b.store.Hold(key, state.Held{ID: id, Text: content, At: time.Now().UnixNano(), Expires: time.Now().Add(relay.Retention).UnixNano()}); err != nil {
 		return false, err
 	}
@@ -44,7 +58,7 @@ func (b *Backend) holdAgy(ctx context.Context, s registry.Session, id, content s
 		return false, nil
 	}
 	if err != nil || status(current) != contract.PeerStatusIdle {
-		return true, nil //nolint:nilerr // The message is stored, so the next hook or wake pass delivers it.
+		return true, nil
 	}
 	return !b.wakeAgy(ctx, current), nil
 }
@@ -124,7 +138,7 @@ func (b *Backend) wakeHeldAgy(ctx context.Context) {
 		if time.Since(since) < agyWakeRetry {
 			continue
 		}
-		if s, live, e := b.targetSession(ctx, key); e == nil && live && s.Agy {
+		if s, live, e := b.targetSession(ctx, key); e == nil && live && s.Agy && s.LaunchSession == "" {
 			// A hung agy command must not hold up every other session's presence.
 			b.wakes.Go(func() { b.wakeAgy(ctx, s) })
 		}
@@ -136,8 +150,19 @@ func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) er
 	if b.store == nil || !b.eligible(s) {
 		return os.ErrNotExist
 	}
-	key := s.MeshKey()
 	b.mu.Lock()
+	a, managed := b.agyProcessLocked(s.Key)
+	if managed {
+		if !a.open() || !a.Turn || s.SessionID != a.Session.SessionID {
+			b.mu.Unlock()
+			return nil
+		}
+		s = a.Session
+	} else if s.LaunchSession != "" {
+		b.mu.Unlock()
+		return nil
+	}
+	key := s.MeshKey()
 	taken := b.delivering[key]
 	b.delivering[key] = true
 	b.mu.Unlock()
@@ -149,6 +174,23 @@ func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) er
 		delete(b.delivering, key)
 		b.mu.Unlock()
 	}()
+	if managed {
+		var texts []string
+		for _, d := range a.Held[a.Taken:] {
+			text, err := d.ThreadText()
+			if err != nil {
+				return err
+			}
+			texts = append(texts, text)
+		}
+		if len(texts) == 0 {
+			return nil
+		}
+		if err := write(texts); err != nil {
+			return err
+		}
+		return b.update(a.ID, func(v *launch) { v.Taken += len(texts) })
+	}
 	held := b.store.Held(key)
 	if len(held) == 0 {
 		return nil

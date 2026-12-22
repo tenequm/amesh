@@ -38,13 +38,23 @@ type agentDriver interface {
 }
 
 func (b *Backend) driver(a launch) agentDriver {
+	if a.agy() {
+		return agyAgent{b}
+	}
 	if a.codex() {
 		return codexAgent{b, b.app(a)}
 	}
 	return b
 }
 
+type threadRecord struct {
+	Agent *launch `json:"codex,omitempty"`
+	Agy   *launch `json:"agy,omitempty"`
+}
+
 type launch struct {
+	AgyRun         *agyRun         `json:"agyRun,omitzero"`
+	Taken          int             `json:"taken,omitzero"` // Prefix of Held already taken by agy, awaiting delivery reports.
 	Loaded         bool            `json:"loaded,omitzero"`
 	ArchivePending bool            `json:"archivePending,omitzero"`
 	LastTurn       string          `json:"lastTurn,omitzero"`
@@ -84,7 +94,9 @@ type launch struct {
 	Answers             map[string]int64     `json:"answers,omitzero"`
 }
 
-func (a launch) codex() bool { return value(a.Client) == "codex" }
+func (a launch) agy() bool      { return value(a.Client) == "agy" }
+func (a launch) threaded() bool { return a.codex() || a.agy() }
+func (a launch) codex() bool    { return value(a.Client) == "codex" }
 
 func (a launch) active() bool {
 	return a.State == "launching" || a.State == "running" || a.State == "idle" || a.State == "closing"
@@ -94,6 +106,9 @@ func (a *launch) popHeld() {
 	a.Resent = maps.Clone(a.Resent)
 	delete(a.Resent, a.Held[0].ID)
 	a.Held = a.Held[1:]
+	if a.Taken > 0 {
+		a.Taken--
+	}
 	a.Pending = ""
 }
 
@@ -125,7 +140,9 @@ func (b *Backend) saveLocked(a launch) error {
 	// Older daemons must not try to resume or stop these records with the Claude CLI.
 	var disk any = a
 	if a.codex() {
-		disk = codexRecord{&a}
+		disk = threadRecord{Agent: &a}
+	} else if a.agy() {
+		disk = threadRecord{Agy: &a}
 	}
 	if err := b.store.PutAgent(a.ID, disk); err != nil {
 		return err
@@ -159,9 +176,12 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 		if err := json.Unmarshal(raw, &a); err != nil { //nolint:musttag // Embedded registry sessions and deliveries retain their internal field names on disk.
 			return err
 		}
-		var wrapper codexRecord
+		var wrapper threadRecord
 		if err := json.Unmarshal(raw, &wrapper); err != nil { //nolint:musttag // The wrapped launch uses the same internal session and delivery fields.
 			return err
+		}
+		if wrapper.Agy != nil {
+			a = *wrapper.Agy
 		}
 		if wrapper.Agent != nil {
 			a = *wrapper.Agent
@@ -174,12 +194,21 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 			a.Interrupted = time.Now()
 		}
 		b.agents[id] = a
+		if a.agy() {
+			if a.active() && a.State != "launching" && !a.Removed {
+				b.hostThreadLocked(a)
+				if a.AgyRun != nil && b.trackAgy != nil {
+					b.trackAgy(a.Session.Key, a.Session.SessionID, a.Folder)
+				}
+			}
+			continue
+		}
 		if a.active() && a.codex() && a.Session.SessionID != "" && !a.Removed {
 			if app := b.app(a); app != nil {
 				app.Manage(a.Session.SessionID)
 			}
 			if a.State != "launching" {
-				b.hostCodexLocked(a)
+				b.hostThreadLocked(a)
 			}
 			continue
 		}
@@ -237,7 +266,7 @@ func (b *Backend) admitAgent(ctx context.Context, s registry.Session) (registry.
 		_, known := b.members[s.Key.MeshKey()]
 		var match launch
 		for _, a := range b.agents {
-			if a.codex() {
+			if a.threaded() {
 				continue
 			}
 			if a.State == "launching" && a.Session.LaunchSession == "" && !known && sameFolder(a.Folder, s.CWD) {
@@ -281,6 +310,66 @@ func (b *Backend) admitAgent(ctx context.Context, s registry.Session) (registry.
 	}
 }
 
+func (b *Backend) countsTowardLimit(a launch) bool {
+	if a.agy() {
+		if a.State == "launching" {
+			return true
+		}
+		if a.AgyRun == nil {
+			return false
+		}
+		live, err := a.AgyRun.alive()
+		return live || err != nil
+	}
+	if a.codex() {
+		app := b.app(a)
+		return a.State == "launching" || a.active() && a.Loaded && !a.Removed && (app == nil || !app.Absent())
+	}
+	return a.active() && a.State != "idle"
+}
+
+// awaitLauncher reports that a missing launcher may still return: its pipe reconnects after amesh or Codex restarts.
+func (b *Backend) awaitLauncher(a launch) bool {
+	if !a.threaded() || !a.open() {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.away[a.ID].IsZero() {
+		b.away[a.ID] = time.Now()
+	}
+	if b.launcherAwayLocked(a) {
+		return true
+	}
+	delete(b.away, a.ID)
+	slog.Warn("agent answer dropped, its launcher did not return", "id", a.ID)
+	return false
+}
+
+func (b *Backend) launcherAwayLocked(a launch) bool {
+	since := b.away[a.ID]
+	return !since.IsZero() && time.Since(since) < launcherGrace && a.open() && !b.members[a.Local].hosted
+}
+
+func (b *Backend) hostThreadLocked(a launch) {
+	s := a.Session
+	s.Status = "idle"
+	if a.AgyRun != nil {
+		s.Status = "busy"
+	}
+	m := member{session: s, address: a.Address, last: a.Last, hosted: b.eligible(s)}
+	if _, halt := b.client.Connection(); errors.Is(halt, hub.ErrNoHub) {
+		if m.address == "" {
+			m.address = b.localAddress(s)
+		}
+	} else if a.State == "launching" {
+		m.address = ""
+		m.dirty = true
+	}
+	b.members[s.MeshKey()] = m
+	b.changed()
+}
+
 func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, started int64) error {
 	all, known := b.projects()
 	b.mu.Lock()
@@ -304,7 +393,11 @@ func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, 
 		reason = "spawn_unsupported"
 		detail = b.machineName(conn) + " does not launch Codex agents."
 		known = []string{}
-	case e.Client != nil && *e.Client != "codex" && *e.Client != "claude":
+	case a.agy() && !b.offersAgy():
+		reason = "spawn_unsupported"
+		detail = b.machineName(conn) + " does not launch Antigravity agents."
+		known = []string{}
+	case e.Client != nil && !a.threaded() && *e.Client != "claude":
 		reason = "spawn_unsupported"
 		detail = "Unsupported agent client."
 		known = []string{}
@@ -372,7 +465,7 @@ func (b *Backend) runAgents() {
 			}
 			continue
 		}
-		if a.ArchivePending || b.codexChanged(a) || a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 && !b.launcherAwayLocked(a) || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
+		if a.AgyRun != nil || a.ArchivePending || b.codexChanged(a) || a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 && !b.launcherAwayLocked(a) || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
 			b.scheduleLocked(id)
 		}
 	}
@@ -382,7 +475,7 @@ func (b *Backend) runAgents() {
 func (b *Backend) settleTurnsLocked() {
 	for id, a := range b.agents {
 		m := b.members[a.Session.MeshKey()]
-		if a.codex() || !a.Turn || a.State != "running" || !m.idleSince.IsZero() || status(m.session) != contract.PeerStatusIdle {
+		if a.threaded() || !a.Turn || a.State != "running" || !m.idleSince.IsZero() || status(m.session) != contract.PeerStatusIdle {
 			if !b.settled[id].IsZero() {
 				delete(b.settled, id)
 				delete(b.recovered, id)
@@ -416,8 +509,12 @@ func (b *Backend) runAgentWork(ctx context.Context) {
 
 func (b *Backend) drive(ctx context.Context, id string) error {
 	a := b.record(id)
+	startingAgy := a.agy() && a.State == "launching"
 	if a.State == "launching" {
 		err := b.startAgent(ctx, a)
+		if errors.Is(err, errWaiting) {
+			return nil
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -462,6 +559,9 @@ func (b *Backend) drive(ctx context.Context, id string) error {
 		}
 	}
 	if a.active() {
+		if startingAgy {
+			return b.flushAgent(ctx, id, false)
+		}
 		err := b.driver(a).recoverTurn(ctx, id)
 		if errors.Is(err, errWaiting) {
 			return b.sendReplies(ctx, id)
@@ -554,7 +654,18 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 			return nil
 		}
 		m, ok := b.member(a.Session.MeshKey())
-		if ok && (a.codex() || m.pipes > 0) && m.address != "" {
+		if a.agy() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := a.AgyRun.ready(); err != nil {
+				return err
+			}
+		}
+		if ok && (a.threaded() || m.pipes > 0) && m.address != "" {
+			if a.agy() && a.Local == "" && (len(a.Held) == 0 || !a.Held[0].FromLauncher || a.Held[0].Notice) {
+				return errWaiting
+			}
 			if a.Local != "" {
 				sender, live, err := b.targetSession(ctx, a.Local)
 				if err == nil && !live && a.codex() && pause(ctx, memberPoll) == nil {
@@ -568,23 +679,32 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 					return errors.New("brief delivery failed")
 				}
 			}
-			return b.update(a.ID, func(v *launch) {
-				if v.State != "launching" {
-					return
+			if a.agy() {
+				current := b.record(a.ID)
+				if !current.open() {
+					return nil
 				}
-				v.Brief = ""
-				if v.codex() {
-					v.Address, v.Loaded = m.address, true
-				}
-				v.State = "running"
-				v.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "started", Address: &m.address}
-				v.Report = a.Local != ""
-			})
+				return (agyAgent{b}).submit(ctx, current, current.Held[0], m.address)
+			}
+			return b.update(a.ID, func(v *launch) { v.started(m.address) })
 		}
 		if err := pause(ctx, memberPoll); err != nil {
 			return err
 		}
 	}
+}
+
+func (a *launch) started(address string) {
+	if a.State != "launching" {
+		return
+	}
+	a.Brief = ""
+	if a.threaded() {
+		a.Address, a.Loaded = address, a.codex()
+	}
+	a.State = "running"
+	a.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "started", Address: &address}
+	a.Report = a.Local != ""
 }
 
 func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.Delivery, sender string) (bool, error) {
@@ -603,7 +723,7 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 		d.Message.FromName = a.Launcher.Name
 	}
 	if s.SocketPath == "" || len(a.Held) > 0 {
-		if !a.codex() && s.SocketPath == "" && a.State == "running" {
+		if !a.threaded() && s.SocketPath == "" && a.State == "running" {
 			m := b.members[key]
 			if m.session.Key == s.Key {
 				m.markIdle()
@@ -612,16 +732,12 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 				a.State = "idle"
 			}
 		}
-		if !slices.ContainsFunc(a.Held, func(h relay.Delivery) bool { return h.ID == d.ID }) {
-			a.Held = append(slices.Clone(a.Held), d)
-			if err := b.saveLocked(a); err != nil {
-				b.mu.Unlock()
-				return false, err
-			}
+		if a.agy() {
+			b.mu.Unlock()
+			return b.holdAgyDelivery(ctx, s, d, "")
 		}
-		b.scheduleLocked(a.ID)
-		b.mu.Unlock()
-		return true, nil
+		defer b.mu.Unlock()
+		return b.holdAgentLocked(a, d)
 	}
 	b.mu.Unlock()
 	err := b.writeAgent(ctx, a.ID, d)
@@ -645,9 +761,35 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 	return true, nil
 }
 
+func (b *Backend) holdAgentLocked(a launch, d relay.Delivery) (bool, error) {
+	if !slices.ContainsFunc(a.Held, func(h relay.Delivery) bool { return h.ID == d.ID }) {
+		if a.agy() && a.State == "launching" && d.FromLauncher && !d.Notice && (len(a.Held) == 0 || !a.Held[0].FromLauncher || a.Held[0].Notice || d.ID == a.ID) {
+			a.Held = append([]relay.Delivery{d}, a.Held...)
+		} else {
+			a.Held = append(slices.Clone(a.Held), d)
+		}
+		if err := b.saveLocked(a); err != nil {
+			return false, err
+		}
+	}
+	b.scheduleLocked(a.ID)
+	return true, nil
+}
+
 func notConnected(err error) bool {
 	dial, ok := errors.AsType[*net.OpError](err)
 	return ok && dial.Op == "dial"
+}
+
+func (b *Backend) delivered(d relay.Delivery) error {
+	kind := state.ThreadMessage
+	if d.Notice {
+		kind = "notice"
+	}
+	if _, err := b.store.BeginWrite(d.Log, d.ID, d.Session, time.Now().Add(relay.Retention), kind); err != nil {
+		return err
+	}
+	return b.store.MarkWritten(d.Log, d.ID)
 }
 
 func (b *Backend) writeAgent(ctx context.Context, id string, d relay.Delivery) error {
@@ -701,11 +843,16 @@ func (b *Backend) dropHeld(ctx context.Context, id string) error {
 	if len(a.Held) == 0 {
 		return nil
 	}
-	for _, d := range a.Held {
+	for i, d := range a.Held {
+		if i < a.Taken {
+			if err := b.delivered(d); err != nil {
+				return err
+			}
+		}
 		if d.Notice {
 			continue
 		}
-		if a.codex() {
+		if a.threaded() {
 			if d.Log != "" && b.replacedLog(d.Log) {
 				continue
 			}
@@ -726,7 +873,7 @@ func (b *Backend) dropHeld(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	return b.update(id, func(v *launch) { v.Held = nil })
+	return b.update(id, func(v *launch) { v.Held = nil; v.Taken = 0 })
 }
 
 func (b *Backend) wakeAgent(ctx context.Context, a launch) error {
@@ -808,7 +955,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 		if known, err := b.store.Contains(d.Log, d.ID); err != nil {
 			return err
 		} else if known {
-			if a.codex() && d.Log != "" && !d.Notice {
+			if a.threaded() && d.Log != "" && !d.Notice {
 				if err = b.report(ctx, d.Log, d.ID, d.Session, "accepted", ""); err != nil {
 					return err
 				}
@@ -822,16 +969,16 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 		if err != nil {
 			return err
 		}
-		if a.codex() && d.Notice && a.State == "idle" {
+		if a.threaded() && d.Notice && a.State == "idle" {
 			if err = b.update(id, (*launch).popHeld); err != nil {
 				return err
 			}
 			continue
 		}
-		if a.codex() && !live {
+		if a.threaded() && !live {
 			unwakeable = true
 		}
-		if !unwakeable && !a.codex() && (!live || s.SocketPath == "") {
+		if !unwakeable && !a.threaded() && (!live || s.SocketPath == "") {
 			if err = b.wakeAgent(ctx, a); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -845,7 +992,10 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 		if !drop {
 			d.Inbox = s.SocketPath
 			err = b.driver(a).writeAgent(ctx, id, d)
-			if a.codex() && codex.Retry(err) {
+			if errors.Is(err, errWaiting) {
+				return nil
+			}
+			if a.codex() && codex.Retry(err) || a.agy() && b.record(id).Taken > 0 && err != nil {
 				return err
 			}
 			if ctx.Err() != nil {
@@ -860,7 +1010,7 @@ func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) er
 			}
 			drop = err != nil
 		}
-		if a.codex() && !drop && d.Log != "" && !d.Notice {
+		if a.threaded() && !drop && d.Log != "" && !d.Notice {
 			if err = b.report(ctx, d.Log, d.ID, d.Session, "accepted", ""); err != nil {
 				return err
 			}
@@ -910,7 +1060,7 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 			return ctx.Err()
 		}
 		if err != nil {
-			if a.codex() && codex.Retry(err) {
+			if errors.Is(err, errWaiting) || a.codex() && codex.Retry(err) {
 				return err
 			}
 			result := contract.AgentResult{ID: a.CloseID, Op: "stop", State: "failed", Reason: new(contract.AgentReasonStopFailed), Message: new(err.Error())}
@@ -919,7 +1069,7 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 			}
 			return b.update(a.ID, func(v *launch) {
 				v.State = "running"
-				if !v.codex() && v.Session.SocketPath == "" || v.codex() && !v.Loaded {
+				if !v.threaded() && v.Session.SocketPath == "" || v.codex() && !v.Loaded || v.agy() && v.AgyRun == nil {
 					v.State = "idle"
 				}
 				v.CloseID = ""
@@ -958,7 +1108,7 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 	b.mu.Lock()
 	b.forgetMember(key, m.session)
 	b.mu.Unlock()
-	if a.codex() {
+	if a.threaded() {
 		b.releaseNative(key)
 	}
 	if err := b.update(a.ID, func(v *launch) {
