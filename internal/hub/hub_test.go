@@ -780,3 +780,34 @@ func TestSpawnIDConflict(t *testing.T) {
 		t.Fatal("wrong conflict", err)
 	}
 }
+
+func TestHeartbeatSendsOnlyAChangedOffer(t *testing.T) {
+	beats := make(chan contract.HeartbeatRequest, 1)
+	srv := hubtest.New(t, map[string]http.HandlerFunc{
+		"POST /peer/hello": hubtest.Reply(t, "helloResponse"),
+		"POST /peer/heartbeat": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.HeartbeatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			beats <- req
+			_, _ = io.WriteString(w, "{}")
+		},
+	})
+	c := enrolled(t, srv.URL)
+	offer := &contract.SpawnOffer{Projects: []string{"app"}}
+	c.SpawnOffer = func() *contract.SpawnOffer { return offer }
+	if _, err := c.Hello(t.Context(), contract.HelloRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, projects := range [][]string{{"app"}, {"app", "site"}, {"app", "site"}} {
+		changed := len(projects) != len(offer.Projects)
+		offer = &contract.SpawnOffer{Projects: projects}
+		if _, err := c.Heartbeat(t.Context(), contract.HeartbeatRequest{Spawn: offer}); err != nil {
+			t.Fatal(err)
+		}
+		if req := <-beats; (req.Spawn != nil) != changed {
+			t.Fatal("wrong offer in heartbeat", projects)
+		}
+	}
+}

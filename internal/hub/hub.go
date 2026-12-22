@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 
 type Client struct {
 	SpawnOffer func() *contract.SpawnOffer
+	offered    *contract.SpawnOffer
 	cfg        config.Config
 	http       *http.Client
 	key        func() (identity, error)
@@ -178,7 +180,7 @@ func (c *Client) open(ctx context.Context, method, route string, payload any, me
 		_ = resp.Body.Close()
 		if e.Status == http.StatusForbidden {
 			msg := strings.ToLower(e.Body.Message)
-			if route == "/heartbeat" || method == http.MethodPut && strings.HasPrefix(route, "/sessions/") || e.Body.Error == contract.ErrorCodeNotMember && strings.Contains(msg, "network path") && strings.Contains(msg, "not allowed") {
+			if e.Body.Error == "" || route == "/heartbeat" || method == http.MethodPut && strings.HasPrefix(route, "/sessions/") || e.Body.Error == contract.ErrorCodeNotMember && strings.Contains(msg, "network path") && strings.Contains(msg, "not allowed") {
 				c.http.CloseIdleConnections()
 			}
 		}
@@ -320,6 +322,7 @@ func (c *Client) helloLocked(ctx context.Context, req contract.HelloRequest) (co
 	c.verifying = false
 	c.mu.Lock()
 	c.current = v
+	c.offered = req.Spawn
 	c.mu.Unlock()
 	c.signalOutbox()
 	return v, nil
@@ -421,15 +424,26 @@ func (c *Client) End(ctx context.Context, key string, req contract.SessionEndReq
 func (c *Client) Heartbeat(ctx context.Context, req contract.HeartbeatRequest) (contract.HeartbeatResponse, error) {
 	c.presenceMu.Lock()
 	defer c.presenceMu.Unlock()
+	offer := req.Spawn
 	return retryWrite(ctx, c, "", false, func(epoch int64) (contract.HeartbeatResponse, error) {
 		req.Epoch = epoch
 		c.mu.Lock()
 		req.Cursor = c.cursor
+		req.Spawn = offer
+		if reflect.DeepEqual(offer, c.offered) {
+			req.Spawn = nil // Absent means unchanged.
+		}
 		c.mu.Unlock()
 		if req.Sessions == nil {
 			req.Sessions = []contract.HeartbeatRequestSessionsItem{}
 		}
-		return rpc[contract.HeartbeatResponse](ctx, c, http.MethodPost, "/heartbeat", req)
+		resp, err := rpc[contract.HeartbeatResponse](ctx, c, http.MethodPost, "/heartbeat", req)
+		if err == nil && req.Spawn != nil {
+			c.mu.Lock()
+			c.offered = offer
+			c.mu.Unlock()
+		}
+		return resp, err
 	})
 }
 
