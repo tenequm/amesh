@@ -451,7 +451,7 @@ paths:
         - name: t3Thread
           in: query
           required: false
-          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint, or an agy process that T3 Code started, with no other session among its ancestors, so a session started inside a T3 thread keeps its own process identity. While the thread's Claude process is still running, another process reporting the same thread keeps its own process identity too. The pipe omits the parameter when the id does not match the pattern, and retries once without it when the daemon refuses the upgrade with 400. Lane pipes omit it.
+          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint, or an agy process that T3 Code started, with no other Claude Code or agy session among its ancestors, so a session started inside a T3 thread keeps its own process identity. While the thread's Claude process is still running, another Claude process reporting the same thread keeps its own process identity too. The newest agy process takes the thread. The pipe omits the parameter when the id does not match the pattern, and retries once without it when the daemon refuses the upgrade with 400. Lane pipes omit it.
           schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$'}
         - name: reconnect
           in: query
@@ -506,10 +506,11 @@ paths:
     post:
       tags: [daemon]
       operationId: postHook
-      summary: Claude Code hook input, forwarded by amesh hook (D24, R15, *proposed*)
+      summary: Claude Code or agy hook input, forwarded by amesh hook (D24, R15, *proposed*)
       description: |-
         `amesh hook` is a pipe like `amesh mcp`: it posts its stdin (the hook input) here,
-        prints the response body to stdout on `200` and nothing otherwise, and always exits 0.
+        prints the response body to stdout on `200` and nothing otherwise (`{}` for agy), and always
+        exits 0.
         The daemon identifies the session by the kernel peer pid at accept time (the hook's
         parent is the session's `claude`). One endpoint serves both hooks, by
         `hook_event_name`:
@@ -535,8 +536,8 @@ paths:
           `tool_input.to` that is one of the daemon's relay addresses, `200` with the deny;
           otherwise `204`.
 
-        Antigravity CLI (agy) hooks use the same command and endpoint, told apart by
-        `hookEventName` and identified by the agy process above the hook:
+        Antigravity CLI (agy) hooks use the same command and endpoint. The daemon tells them apart by
+        the agy process above the hook, and the schemas below cover only Claude Code's hooks:
 
         - `PreInvocation`: `200` with `injectSteps` holding the messages that wait for this
           conversation, one `systemMessage` each; `204` when none wait.
@@ -559,7 +560,7 @@ paths:
               hookGuardSubagentSendMessage: {$ref: '#/components/examples/hookGuardSubagentSendMessage'}
       responses:
         '200':
-          description: Hook output for Claude Code, printed as is.
+          description: Hook output for Claude Code or agy, printed as is.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/HookOutputPreToolUse'}
@@ -577,7 +578,7 @@ paths:
               examples:
                 localBadRequest: {$ref: '#/components/examples/localBadRequest'}
         '403':
-          description: The caller is not a Claude Code session.
+          description: The caller is not a Claude Code or agy session.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LocalError'}
@@ -2030,8 +2031,8 @@ components:
           c3n-MHUOLraqLSy4lX8rIw
           deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQCX94T079KAUBabH8qwoR1dQxeYa_uuTpRy3WYwzjkWDAIgDrB1Y45trw6BT1B9wAF9PAgNSvdaUZGXA0gz6Zfcc8w
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIQCX94T079KAUBabH8qwoR1dQxeYa_uuTpRy3WYwzjkWDAIgDrB1Y45trw6BT1B9wAF9PAgNSvdaUZGXA0gz6Zfcc8w
+        signature: MEQCIAas7sf-jZ4q7jwFTEYycH797_eHZSNVGXo1VV0aw541AiB3HvlRPpHRsIlFfzCdIncKdsBUs5Cg2W3tEenraOrd9A
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEQCIAas7sf-jZ4q7jwFTEYycH797_eHZSNVGXo1VV0aw541AiB3HvlRPpHRsIlFfzCdIncKdsBUs5Cg2W3tEenraOrd9A
         signatureValid: true
     sigEventsConnect:
       summary: 'Valid, GET /peer/events'
@@ -2055,8 +2056,8 @@ components:
           gDZl6DWT3atXh6Z_x2AT1A
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQDqnchRUpO3Zh0gs7XW4l9KSFbzwTPbnEvDKrq3j-S8LAIhAOYsdVAlIAeYc5eIN5-XR4FcenWLht6vbsey7Z-uolh9
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQDqnchRUpO3Zh0gs7XW4l9KSFbzwTPbnEvDKrq3j-S8LAIhAOYsdVAlIAeYc5eIN5-XR4FcenWLht6vbsey7Z-uolh9
+        signature: MEUCIBV3aM_rT5hzWK1JoyTYWBvRW_rSwzDxXH2dFWY5r2wFAiEA76jzkmzsuxdVTg1ec5fFwATrJlNSqe9ws6UNg1i0m8c
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIBV3aM_rT5hzWK1JoyTYWBvRW_rSwzDxXH2dFWY5r2wFAiEA76jzkmzsuxdVTg1ec5fFwATrJlNSqe9ws6UNg1i0m8c
         signatureValid: true
     sigGetPeersFilter:
       summary: 'Valid, GET /peer/peers with a filter'
@@ -2080,8 +2081,8 @@ components:
           4eIavNJcFsJcPJOWdcqsfg
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQDk1TDAS_cZ_ZiNctPzlhWniGPbJIOg9XLGG_gCU-JHTgIhAIwb7r4wOyT_AtiMErUmRrzqpJ1JL14xpbLNynlwePpx
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQDk1TDAS_cZ_ZiNctPzlhWniGPbJIOg9XLGG_gCU-JHTgIhAIwb7r4wOyT_AtiMErUmRrzqpJ1JL14xpbLNynlwePpx
+        signature: MEYCIQC1zKa6RxyWZOdY_0emjeAmXjLFvdhVpSymFHDdItpNwQIhAO4W03uWGvSc09MJXq2U30pVjDU49BSLTMbcoW1JnObj
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQC1zKa6RxyWZOdY_0emjeAmXjLFvdhVpSymFHDdItpNwQIhAO4W03uWGvSc09MJXq2U30pVjDU49BSLTMbcoW1JnObj
         signatureValid: true
     sigPostMessage:
       summary: 'Valid, POST /peer/messages'
@@ -2105,8 +2106,8 @@ components:
           f302A6d7AdJeQ4Xd1umgBQ
           76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIEZunJnbFjWhEDz0vTPltSnn3E-C9GwFWeqgTC6tzV96AiEApefHkD0aipzYoA9m2eBzAu68axOZSHZsz4rkYfv_QPE
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIEZunJnbFjWhEDz0vTPltSnn3E-C9GwFWeqgTC6tzV96AiEApefHkD0aipzYoA9m2eBzAu68axOZSHZsz4rkYfv_QPE
+        signature: MEUCIQDYJIpNsCJ3RM-0W8ESLAJIRXsx_YeCZmGFHxW4UXu9QgIgECRSia4jSIATyDGN4N9SUDW62JhaPPJzm76CdHG0ieo
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIQDYJIpNsCJ3RM-0W8ESLAJIRXsx_YeCZmGFHxW4UXu9QgIgECRSia4jSIATyDGN4N9SUDW62JhaPPJzm76CdHG0ieo
         signatureValid: true
     sigBadChangedBody:
       summary: 'Tampered body, must not verify'
@@ -2130,8 +2131,8 @@ components:
           agYlKuRtFDQDhynLE0sM7g
           316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQCmp4DGC4mK-KrRsrH0gRmnOUa6uC85zRcA4tn_5TY6PQIgazAZEipC1uMlXh2l9w9S-IBfOa1GRnRJ0CxTPBZ2dKw
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCIQCmp4DGC4mK-KrRsrH0gRmnOUa6uC85zRcA4tn_5TY6PQIgazAZEipC1uMlXh2l9w9S-IBfOa1GRnRJ0CxTPBZ2dKw
+        signature: MEYCIQDrs-bR7nEYrrfun2Tbq3SJu6Ttkg0A5eJkQwnt1n9dtwIhAPn7Bro5aHQZEaau0rZI-AGzK1qmCt1Ll76FhvwYLTLa
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEYCIQDrs-bR7nEYrrfun2Tbq3SJu6Ttkg0A5eJkQwnt1n9dtwIhAPn7Bro5aHQZEaau0rZI-AGzK1qmCt1Ll76FhvwYLTLa
         signatureValid: false
         note: Signed over the original body hash; the header carries the changed body hash, so the signature does not verify.
     envAgentMessage:
