@@ -1,0 +1,865 @@
+package mesh
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tenequm/amesh/internal/contract"
+	"github.com/tenequm/amesh/internal/hub"
+	"github.com/tenequm/amesh/internal/registry"
+	"github.com/tenequm/amesh/internal/relay"
+	"github.com/tenequm/amesh/internal/state"
+)
+
+// localReply is an answer for a launcher on this machine that is not in its inbox yet.
+type localReply struct {
+	ID       string `json:"id"`
+	Text     string `json:"text"`
+	FromMode string `json:"fromMode,omitzero"`
+}
+
+type launch struct {
+	contract.SpawnEvent `json:"spawn"`
+	Socket              string               `json:"socket,omitzero"`
+	State               string               `json:"state,omitzero"`
+	Folder              string               `json:"folder,omitzero"`
+	Background          string               `json:"background,omitzero"`
+	Local               string               `json:"local,omitzero"`
+	Brief               string               `json:"brief,omitzero"`
+	Address             string               `json:"address,omitzero"`
+	Log                 string               `json:"log,omitzero"`
+	Started             int64                `json:"started,omitzero"`
+	Attempted           bool                 `json:"attempted,omitzero"`
+	Turn                bool                 `json:"turn,omitzero"`
+	Queued              bool                 `json:"queued,omitzero"`
+	Notice              bool                 `json:"notice,omitzero"`
+	Session             registry.Session     `json:"session,omitzero"`
+	Last                state.Registration   `json:"last,omitzero"`
+	Gone                time.Time            `json:"gone,omitzero"`
+	Ended               time.Time            `json:"ended,omitzero"`
+	CloseID             string               `json:"closeID,omitzero"`
+	CloseLog            string               `json:"closeLog,omitzero"`
+	Kept                string               `json:"kept,omitzero"`
+	Removed             bool                 `json:"removed,omitzero"`
+	Held                []relay.Delivery     `json:"held,omitzero"`
+	Replies             []localReply         `json:"replies,omitzero"`
+	Result              contract.AgentResult `json:"result,omitzero"`
+	Report              bool                 `json:"report,omitzero"`
+	Answers             map[string]int64     `json:"answers,omitzero"`
+}
+
+func (a launch) active() bool {
+	return a.State == "launching" || a.State == "running" || a.State == "idle" || a.State == "closing"
+}
+func (a launch) open() bool          { return a.active() && a.State != "closing" }
+func (a launch) deadline() time.Time { return time.UnixMilli(a.Started).Add(75 * time.Second) }
+
+func (b *Backend) agentLocked(key string) (launch, bool) {
+	for _, a := range b.agents {
+		if a.Session.LaunchSession != "" && a.Session.MeshKey() == key {
+			return a, true
+		}
+	}
+	return launch{}, false
+}
+
+func (b *Backend) agent(key string) (launch, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.agentLocked(key)
+}
+
+func (b *Backend) record(id string) launch {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.agents[id]
+}
+
+func (b *Backend) saveLocked(a launch) error {
+	if err := b.store.PutAgent(a.ID, a); err != nil {
+		return err
+	}
+	b.agents[a.ID] = a
+	return nil
+}
+
+func (b *Backend) update(id string, change func(*launch)) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	a, ok := b.agents[id]
+	if !ok {
+		return errors.New("unknown agent")
+	}
+	change(&a)
+	return b.saveLocked(a)
+}
+
+func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) error {
+	for id, raw := range b.store.Agents() {
+		if strings.HasPrefix(id, "ask:") {
+			var q asking
+			if err := json.Unmarshal(raw, &q); err != nil {
+				return err
+			}
+			b.asks[q.ID] = q
+			continue
+		}
+		var a launch
+		if err := json.Unmarshal(raw, &a); err != nil { //nolint:musttag // Embedded registry sessions and deliveries retain their internal field names on disk.
+			return err
+		}
+		if a.State == "launching" {
+			a.Attempted = true
+		}
+		b.agents[id] = a
+		if !a.active() || a.Session.PID == 0 {
+			continue
+		}
+		m := member{session: a.Session, last: a.Last, address: a.Address}
+		if s, ok := live[m.session.Key]; ok {
+			m.session = m.bindProcess(s)
+		} else {
+			m.markIdle()
+		}
+		m.hosted = b.eligible(m.session)
+		key := m.session.MeshKey()
+		b.members[key] = m
+		if a.State != "closing" && a.State != "launching" {
+			if err := b.persist(key, m); err != nil {
+				return err
+			}
+		}
+		if a.Turn && m.idleSince.IsZero() && m.session.Status == "idle" && a.State != "closing" {
+			b.recovered[id] = true
+		}
+	}
+	return nil
+}
+
+const (
+	memberPoll = 100 * time.Millisecond
+	// Each look at Claude Code's session list starts a claude process.
+	listPoll = 500 * time.Millisecond
+)
+
+func pause(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+func (b *Backend) admitAgent(ctx context.Context, s registry.Session) (registry.Session, error) {
+	s.LaunchSession = ""
+	if s.Codex || s.Agy || s.T3ThreadID != "" {
+		return s, nil
+	}
+	seat, _ := b.seat()
+	if s.ConfigDir != seat {
+		return s, nil
+	}
+	for {
+		b.mu.RLock()
+		pending := false
+		_, known := b.members[s.Key.MeshKey()]
+		var match launch
+		for _, a := range b.agents {
+			if a.State == "launching" && a.Session.LaunchSession == "" && !known && sameFolder(a.Folder, s.CWD) {
+				pending = true
+			}
+			if s.SessionID != "" && (a.Session.SessionID == s.SessionID || a.Session.LaunchSession == s.SessionID) || a.Session.Key == s.Key && a.Session.PID != 0 {
+				match = a
+				break
+			}
+		}
+		b.mu.RUnlock()
+		if match.ID != "" {
+			if match.open() {
+				if match.Session.PID != 0 && match.Session.Key != s.Key && match.State != "idle" {
+					if old, err := b.sessions.Resolve(ctx, match.Session.PID); err == nil && old.Key == match.Session.Key {
+						return s, nil
+					}
+				}
+				s.LaunchSession = match.Session.LaunchSession
+				return s, nil
+			}
+			if match.State == "closing" {
+				return s, errors.New("agent closing")
+			}
+			row, err := b.lookup(ctx, match)
+			if err != nil {
+				return s, err
+			}
+			if row.ID != "" && row.PID == s.PID {
+				_, err = b.claude(ctx, "", "stop", row.ID)
+				return s, errors.Join(errors.New("agent already ended"), err)
+			}
+			return s, nil
+		}
+		if !pending {
+			return s, nil
+		}
+		if err := pause(ctx, memberPoll); err != nil {
+			return s, err
+		}
+	}
+}
+
+func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, started int64) error {
+	all, known := b.projects()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.agents[e.ID]; ok {
+		return nil
+	}
+	folder, exists := all[e.Project]
+	a := launch{SpawnEvent: e, State: "launching", Folder: folder, Log: log, Local: local, Brief: brief, Started: started}
+	conn, _ := b.client.Connection()
+	var reason contract.AgentReason
+	var detail string
+	n := 0
+	for _, other := range b.agents {
+		if other.active() && other.State != "idle" {
+			n++
+		}
+	}
+	switch {
+	case !exists:
+		reason = "unknown_project"
+		detail = fmt.Sprintf("%s has no project %q that agents can be launched in.", b.machineName(conn), e.Project)
+	case folder == "":
+		reason = "not_trusted"
+		detail = fmt.Sprintf("Claude Code on %s does not trust %q yet. Its owner has to run claude there once and accept the trust prompt.", b.machineName(conn), e.Project)
+	case n >= b.cfg.SpawnMax:
+		reason = "limit"
+		detail = fmt.Sprintf("%s already runs %d launched agents, its limit. Close one with stop_agent first.", b.machineName(conn), n)
+		known = []string{}
+	}
+	if reason != "" {
+		a.fail(reason, detail, known)
+	}
+	if err := b.saveLocked(a); err != nil {
+		return err
+	}
+	b.scheduleLocked(a.ID)
+	return nil
+}
+
+func (a *launch) fail(reason contract.AgentReason, message string, known []string) {
+	a.State = "failed"
+	a.Brief = ""
+	a.Ended = time.Now()
+	a.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "failed", Reason: &reason, Message: &message, Known: known}
+	a.Report = true
+}
+
+// One worker owns the CLI for an agent. The stream can append messages or mark it closing during a wake.
+func (b *Backend) scheduleLocked(id string) {
+	if b.jobs[id] {
+		return
+	}
+	b.jobs[id] = true
+	b.wakes.Go(func() {
+		defer func() {
+			b.mu.Lock()
+			delete(b.jobs, id)
+			b.mu.Unlock()
+		}()
+		if err := b.drive(b.ctx, id); err != nil && b.ctx.Err() == nil {
+			slog.Warn("agent operation failed", "id", id, "error", err)
+		}
+	})
+}
+
+func (b *Backend) runAgents() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.settleTurnsLocked()
+	for id, q := range b.asks {
+		if b.waiting[id] == nil && time.Since(time.UnixMilli(q.At)) >= 24*time.Hour {
+			b.forgetAskLocked(id)
+		}
+	}
+	for id, a := range b.agents {
+		if !a.Ended.IsZero() && time.Since(a.Ended) >= 24*time.Hour && !a.Report && !b.jobs[id] {
+			if err := b.store.PutAgent(id, nil); err == nil {
+				delete(b.agents, id)
+			}
+			continue
+		}
+		if a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
+			b.scheduleLocked(id)
+		}
+	}
+}
+
+// settleTurnsLocked times how long each agent with an open turn has been idle.
+func (b *Backend) settleTurnsLocked() {
+	for id, a := range b.agents {
+		m := b.members[a.Session.MeshKey()]
+		if !a.Turn || a.State != "running" || !m.idleSince.IsZero() || status(m.session) != contract.PeerStatusIdle {
+			if !b.settled[id].IsZero() {
+				delete(b.settled, id)
+				delete(b.recovered, id)
+			}
+			continue
+		}
+		if b.settled[id].IsZero() {
+			b.settled[id] = time.Now()
+		}
+	}
+}
+
+// settledLocked reports that no Stop hook can still bring the answer of the open turn.
+func (b *Backend) settledLocked(id string) bool {
+	at := b.settled[id]
+	return !at.IsZero() && time.Since(at) >= hookRetry+5*time.Second
+}
+
+func (b *Backend) runAgentWork(ctx context.Context) {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		b.runAgents()
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+func (b *Backend) drive(ctx context.Context, id string) error {
+	a := b.record(id)
+	if a.State == "launching" {
+		err := b.startAgent(ctx, a)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil && b.record(id).State == "launching" {
+			if errors.Is(err, context.DeadlineExceeded) {
+				err = errors.New("the session did not join the mesh in time")
+			}
+			if stopErr := b.stopFailedLaunch(ctx, id); stopErr != nil {
+				slog.Warn("failed launch was not stopped", "id", id, "error", stopErr)
+			}
+			if err = b.update(id, func(v *launch) {
+				if v.State == "launching" {
+					v.fail("launch_failed", err.Error(), []string{})
+				}
+			}); err != nil {
+				return err
+			}
+			if a = b.record(id); a.State == "failed" {
+				b.mu.Lock()
+				delete(b.members, a.Session.MeshKey())
+				b.mu.Unlock()
+			}
+		}
+	}
+	a = b.record(id)
+	// An unreadable launcher must not hold up a close. Its replies stay in the record.
+	if err := b.sendReplies(ctx, id); err != nil && a.State != "closing" {
+		return err
+	}
+	a = b.record(id)
+	if a.State == "closing" {
+		return b.closeAgent(ctx, a)
+	}
+	if a.Report {
+		if err := b.finish(ctx, a.Log, a.Result); err != nil {
+			return err
+		}
+		if err := b.update(id, func(v *launch) { v.Report = false }); err != nil {
+			return err
+		}
+	}
+	if a.active() {
+		if err := b.recoverTurn(ctx, id); err != nil {
+			return err
+		}
+		if err := b.sendReplies(ctx, id); err != nil {
+			return err
+		}
+		return b.flushAgent(ctx, id)
+	}
+	return b.dropHeld(ctx, id)
+}
+
+// A command that timed out or printed no id can still have started a session.
+func (b *Backend) stopFailedLaunch(ctx context.Context, id string) error {
+	a := b.record(id)
+	if !a.Attempted {
+		return nil
+	}
+	var err error
+	if a.Background == "" || a.Session.LaunchSession == "" {
+		var row background
+		if row, err = b.lookup(ctx, a); row.ID != "" {
+			a.Background = row.ID
+			// The session id lets admission recognise a pipe that connects before the stop takes effect.
+			err = b.update(id, func(v *launch) { v.Background, v.Session.SessionID = row.ID, row.SessionID })
+		}
+	}
+	if a.Background != "" {
+		_, stopErr := b.claude(ctx, "", "stop", a.Background)
+		err = errors.Join(err, stopErr)
+	}
+	return err
+}
+
+func (b *Backend) launchCLI(ctx context.Context, a launch) error {
+	b.launching.Lock()
+	defer b.launching.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var id string
+	if a.Attempted {
+		row, err := b.lookup(ctx, a)
+		if err != nil {
+			return err
+		}
+		if row.ID == "" {
+			return errors.New("no matching background session after restart")
+		}
+		id = row.ID
+	} else {
+		projects, _ := b.projects()
+		if projects[a.Project] != a.Folder {
+			return errors.New("project is no longer trusted")
+		}
+		if err := b.update(a.ID, func(v *launch) { v.Attempted = true }); err != nil {
+			return err
+		}
+		var err error
+		id, err = b.background(ctx, a, nil)
+		if err != nil {
+			return err
+		}
+	}
+	return b.update(a.ID, func(v *launch) { v.Background = id })
+}
+
+func (b *Backend) startAgent(ctx context.Context, a launch) error {
+	ctx, cancel := context.WithDeadline(ctx, a.deadline())
+	defer cancel()
+	if a.Background == "" {
+		if err := b.launchCLI(ctx, a); err != nil {
+			return err
+		}
+		a = b.record(a.ID)
+	}
+	for a.Session.LaunchSession == "" {
+		row, err := b.lookup(ctx, a)
+		if err == nil && row.SessionID != "" {
+			if err = b.update(a.ID, func(v *launch) { v.Session.SessionID = row.SessionID; v.Session.LaunchSession = row.SessionID }); err != nil {
+				return err
+			}
+			break
+		}
+		if err = pause(ctx, listPoll); err != nil {
+			return err
+		}
+	}
+	for {
+		a = b.record(a.ID)
+		if a.State != "launching" {
+			return nil
+		}
+		m, ok := b.member(a.Session.MeshKey())
+		if ok && m.pipes > 0 && m.address != "" {
+			if a.Local != "" {
+				sender, live, err := b.targetSession(ctx, a.Local)
+				if err != nil || !live {
+					return errors.New("launcher ended")
+				}
+				result, err := b.sendLocalID(ctx, sender, m, a.Launcher.Peer, a.Brief, defaultHopLimit, a.ID)
+				if err != nil || !result.Accepted {
+					return errors.New("brief delivery failed")
+				}
+			}
+			return b.update(a.ID, func(v *launch) {
+				if v.State != "launching" {
+					return
+				}
+				v.Brief = ""
+				v.State = "running"
+				v.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "started", Address: &m.address}
+				v.Report = a.Local != ""
+			})
+		}
+		if err := pause(ctx, memberPoll); err != nil {
+			return err
+		}
+	}
+}
+
+func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.Delivery, sender string) (bool, error) {
+	key := s.MeshKey()
+	b.mu.Lock()
+	a, ok := b.agentLocked(key)
+	if !ok || !a.open() {
+		b.mu.Unlock()
+		if d.Log == "" {
+			return false, errors.New("agent ended")
+		}
+		return false, b.dropAgent(ctx, a, d, contract.DropReasonEnded)
+	}
+	if sender != "" && sender == a.Local || sender == "" && a.Local == "" && d.ReplyTo == a.Launcher.ID {
+		d.FromLauncher = true
+		d.Message.FromName = a.Launcher.Name
+	}
+	if s.SocketPath == "" || len(a.Held) > 0 {
+		if s.SocketPath == "" && a.State == "running" {
+			m := b.members[key]
+			if m.session.Key == s.Key {
+				m.markIdle()
+				b.members[key] = m
+				a.Session = m.session
+				a.State = "idle"
+			}
+		}
+		if !slices.ContainsFunc(a.Held, func(h relay.Delivery) bool { return h.ID == d.ID }) {
+			a.Held = append(slices.Clone(a.Held), d)
+			if err := b.saveLocked(a); err != nil {
+				b.mu.Unlock()
+				return false, err
+			}
+		}
+		b.scheduleLocked(a.ID)
+		b.mu.Unlock()
+		return true, nil
+	}
+	b.mu.Unlock()
+	err := b.writeAgent(ctx, a.ID, d)
+	if !notConnected(err) {
+		return false, err
+	}
+	// The process ended after its session was resolved, so the worker wakes it.
+	if err = b.update(a.ID, func(v *launch) {
+		if v.open() {
+			v.Held = append(slices.Clone(v.Held), d)
+		}
+	}); err != nil {
+		return false, err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.agents[a.ID].open() {
+		return false, errors.New("agent ended")
+	}
+	b.scheduleLocked(a.ID)
+	return true, nil
+}
+
+func notConnected(err error) bool {
+	dial, ok := errors.AsType[*net.OpError](err)
+	return ok && dial.Op == "dial"
+}
+
+func (b *Backend) writeAgent(ctx context.Context, id string, d relay.Delivery) error {
+	if known, err := b.store.Contains(d.Log, d.ID); known || err != nil {
+		return err
+	}
+	prior := b.record(id)
+	// A message written into an open turn can start a turn of its own after it.
+	if err := b.update(id, func(a *launch) { a.Queued = a.Turn; a.Turn = true; a.Notice = false }); err != nil {
+		return err
+	}
+	if err := b.relays.Write(ctx, d); err != nil {
+		return errors.Join(err, b.update(id, func(a *launch) { a.Turn, a.Queued = prior.Turn, prior.Queued }))
+	}
+	return nil
+}
+
+func (b *Backend) dropAgent(ctx context.Context, a launch, d relay.Delivery, reason contract.DropReason) error {
+	if d.Log == "" {
+		b.tellLocalSender(ctx, a, d, reason)
+		return nil
+	}
+	if b.replacedLog(d.Log) {
+		return nil
+	}
+	return b.report(ctx, d.Log, d.ID, d.Session, "dropped", reason)
+}
+
+// The sender was told that its message is queued, and no hub reports the drop to it.
+func (b *Backend) tellLocalSender(ctx context.Context, a launch, d relay.Delivery, reason contract.DropReason) {
+	slog.Info("message to agent dropped", "id", d.ID, "reason", reason)
+	sender, ok := b.localTarget(d.ReplyAddress)
+	if !ok {
+		return
+	}
+	key := sender.session.MeshKey()
+	if child, launched := b.agent(key); launched && child.Local == a.Session.MeshKey() {
+		return // It is an answer, and nothing about an answer comes back to the agent.
+	}
+	detail := "The agent could not be started again."
+	if reason == contract.DropReasonEnded {
+		detail = "The agent was closed."
+	}
+	if err := b.writeNotice(ctx, b.localConnection(), notice{kind: "agent", cause: "dropped", session: key, source: d.ID, peer: a.Address, detail: detail}); err != nil {
+		slog.Warn("dropped message notice failed", "id", d.ID, "error", err)
+	}
+}
+
+func (b *Backend) dropHeld(ctx context.Context, id string) error {
+	a := b.record(id)
+	if len(a.Held) == 0 {
+		return nil
+	}
+	for _, d := range a.Held {
+		if err := b.dropAgent(ctx, a, d, contract.DropReasonEnded); err != nil {
+			return err
+		}
+	}
+	return b.update(id, func(v *launch) { v.Held = nil })
+}
+
+func (b *Backend) wakeAgent(ctx context.Context, a launch) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	row, err := b.lookup(ctx, a)
+	if err != nil {
+		return err
+	}
+	if row.SessionID == "" {
+		return errors.New("agent session not found")
+	}
+	if err = b.update(a.ID, func(v *launch) { v.Session.SessionID = row.SessionID }); err != nil {
+		return err
+	}
+	// Another live process was started from outside, for example by attaching to it. Its pipe is on the way.
+	if row.PID == 0 || row.PID == a.Session.PID {
+		if err = b.resumeAgent(ctx, a, &row); err != nil {
+			return err
+		}
+	}
+	for {
+		if b.record(a.ID).State == "closing" {
+			return nil
+		}
+		if m, ok := b.member(a.Session.MeshKey()); ok && m.pipes > 0 && m.session.SocketPath != "" && m.session.SessionID == row.SessionID {
+			return nil
+		}
+		if err = pause(ctx, memberPoll); err != nil {
+			return err
+		}
+	}
+}
+
+// Claude Code starts a copy while the previous process is still shutting down, so a copy is removed and the resume repeated.
+func (b *Backend) resumeAgent(ctx context.Context, a launch, row *background) error {
+	const attempts = 4
+	for n := 1; ; n++ {
+		id, err := b.background(ctx, a, row)
+		if err != nil || id == a.Background {
+			return err
+		}
+		if _, err = b.claude(ctx, "", "stop", id); err == nil {
+			_, err = b.claude(ctx, "", "rm", id)
+		}
+		if err != nil || n == attempts {
+			return errors.Join(errors.New("resume started a copy"), err)
+		}
+		if b.record(a.ID).State == "closing" {
+			return nil
+		}
+		if err = pause(ctx, 2*time.Second); err != nil {
+			return err
+		}
+	}
+}
+
+func (b *Backend) flushAgent(ctx context.Context, id string) error {
+	var unwakeable bool
+	var retried string
+	for {
+		a := b.record(id)
+		if a.State == "closing" {
+			return b.closeAgent(ctx, a)
+		}
+		if len(a.Held) == 0 {
+			return nil
+		}
+		d := a.Held[0]
+		if d.Log != "" {
+			b.mu.RLock()
+			ready := b.synchronized
+			b.mu.RUnlock()
+			if _, halt := b.client.Connection(); !ready && !errors.Is(halt, hub.ErrNoHub) {
+				// Its relay is not listening yet, and open entries still count as left over from the previous run.
+				return nil
+			}
+			d.Log = b.store.Log()
+		}
+		if known, err := b.store.Contains(d.Log, d.ID); err != nil {
+			return err
+		} else if known {
+			if err = b.update(id, func(v *launch) { v.Held = v.Held[1:] }); err != nil {
+				return err
+			}
+			continue
+		}
+		s, live, err := b.targetSession(ctx, a.Session.MeshKey())
+		if err != nil {
+			return err
+		}
+		if !unwakeable && (!live || s.SocketPath == "") {
+			if err = b.wakeAgent(ctx, a); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				slog.Warn("agent wake failed", "id", id, "error", err)
+				unwakeable = true
+			}
+			continue
+		}
+		drop := unwakeable
+		if !drop {
+			d.Inbox = s.SocketPath
+			err = b.writeAgent(ctx, id, d)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if notConnected(err) && retried != d.ID {
+				retried = d.ID
+				if err = pause(ctx, time.Second); err != nil {
+					return err
+				}
+				continue
+			}
+			drop = err != nil
+		}
+		if drop {
+			if err := b.dropAgent(ctx, a, d, contract.DropReasonRouteFailed); err != nil {
+				return err
+			}
+		}
+		if err := b.update(id, func(v *launch) { v.Held = v.Held[1:] }); err != nil {
+			return err
+		}
+	}
+}
+
+func (b *Backend) acceptStop(ctx context.Context, key, id, log string) error {
+	b.mu.Lock()
+	a, ok := b.agentLocked(key)
+	if !ok || a.State == "failed" {
+		b.mu.Unlock()
+		return b.finish(ctx, log, contract.AgentResult{ID: id, Op: "stop", State: "failed", Reason: new(contract.AgentReasonStopFailed), Message: new("This session was not launched through the mesh.")})
+	}
+	if a.State == "closed" {
+		b.mu.Unlock()
+		return b.finish(ctx, log, contract.AgentResult{ID: id, Op: "stop", State: "stopped", Address: &a.Address, Kept: optional(a.Kept)})
+	}
+	if a.State == "closing" && a.CloseID != id {
+		b.mu.Unlock()
+		return b.finish(ctx, log, contract.AgentResult{ID: id, Op: "stop", State: "failed", Reason: new(contract.AgentReasonStopFailed), Message: new("This agent is already closing.")})
+	}
+	defer b.mu.Unlock()
+	a.State = "closing"
+	a.CloseID = id
+	a.CloseLog = log
+	if err := b.saveLocked(a); err != nil {
+		return err
+	}
+	b.scheduleLocked(a.ID)
+	return nil
+}
+
+func (b *Backend) closeAgent(ctx context.Context, a launch) error {
+	key := a.Session.MeshKey()
+	if !a.Removed {
+		row, err := b.lookup(ctx, a)
+		if err == nil && row.ID != "" {
+			_, err = b.claude(ctx, "", "stop", a.Background)
+			if row.PID == 0 {
+				err = nil // A session without a process has nothing to stop.
+			}
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			result := contract.AgentResult{ID: a.CloseID, Op: "stop", State: "failed", Reason: new(contract.AgentReasonStopFailed), Message: new(err.Error())}
+			if err = b.finish(ctx, a.CloseLog, result); err != nil {
+				return err
+			}
+			return b.update(a.ID, func(v *launch) {
+				v.State = "running"
+				if v.Session.SocketPath == "" {
+					v.State = "idle"
+				}
+				v.CloseID = ""
+			})
+		}
+		if row.ID != "" {
+			if _, err = b.claude(ctx, "", "rm", a.Background); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				a.Kept = cmp.Or(row.CWD, a.Session.CWD, a.Folder)
+			}
+		}
+		if err = b.update(a.ID, func(v *launch) { v.Removed = true; v.Kept = a.Kept }); err != nil {
+			return err
+		}
+	}
+	if err := b.dropHeld(ctx, a.ID); err != nil {
+		return err
+	}
+	result := contract.AgentResult{ID: a.CloseID, Op: "stop", State: "stopped", Address: &a.Address, Kept: optional(a.Kept)}
+	if a.CloseLog != "" {
+		if err := b.finish(ctx, a.CloseLog, result); err != nil {
+			return err
+		}
+	}
+	b.presence.Lock()
+	defer b.presence.Unlock()
+	b.mu.Lock()
+	m := b.members[key]
+	m.hosted = false
+	b.members[key] = m
+	b.mu.Unlock()
+	if _, halt := b.client.Connection(); !errors.Is(halt, hub.ErrNoHub) {
+		count, err := b.client.Pending(key)
+		if err != nil || count != 0 {
+			return err
+		}
+		if _, err = b.client.End(ctx, key, contract.SessionEndRequest{Reason: "exited"}); err != nil {
+			return err
+		}
+	}
+	b.mu.Lock()
+	b.forgetMember(key, m.session)
+	b.mu.Unlock()
+	if err := b.update(a.ID, func(v *launch) {
+		v.State = "closed"
+		v.Ended = time.Now()
+		v.Turn = false
+		v.Result = result
+		v.Report = v.CloseLog == ""
+		v.Log = v.CloseLog
+	}); err != nil {
+		return err
+	}
+	if a.CloseLog == "" {
+		if err := b.finish(ctx, "", result); err != nil {
+			return err
+		}
+		return b.update(a.ID, func(v *launch) { v.Report = false })
+	}
+	return nil
+}

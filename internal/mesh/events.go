@@ -225,7 +225,9 @@ func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg 
 		return errors.New("message endpoint has no bound relay")
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, ReplyAddress: msg.Endpoint.Peer, ReplyTo: msg.Endpoint.ID, ID: msg.ID, Session: key, Log: conn.Log, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond, Message: envelope.Message{From: ep.from, FromSession: msg.Endpoint.ID, FromName: msg.Endpoint.Name, FromMode: value(msg.FromMode), HopChain: msg.HopChain, Body: msg.Text}}
-	if s.Threaded() || viaT3(s) {
+	if s.LaunchSession != "" {
+		_, err = b.deliverAgent(ctx, s, d, "")
+	} else if s.Threaded() || viaT3(s) {
 		if s.Codex {
 			b.linkReply(d, key, "", true)
 		}
@@ -243,8 +245,9 @@ func (b *Backend) receive(ctx context.Context, conn contract.HelloResponse, msg 
 			return b.report(ctx, conn.Log, msg.ID, key, contract.DeliveryStateUnknown, "")
 		}
 		return b.report(ctx, conn.Log, msg.ID, key, contract.DeliveryStateAccepted, "")
+	} else {
+		err = b.relays.Write(ctx, d)
 	}
-	err = b.relays.Write(ctx, d)
 	if err == nil || ctx.Err() != nil {
 		return err
 	}
@@ -387,6 +390,24 @@ func (r *streamRun) handle(ctx context.Context, item contract.EventStreamItem) e
 		b.mu.Unlock()
 		r.synchronized = true
 		b.connectivity(nil)
+	case "spawn":
+		var e contract.SpawnEvent
+		if err = json.Unmarshal(data, &e); err != nil {
+			return err
+		}
+		return r.enqueue(ctx, e.ID, e.Seq, func() error { return b.take(ctx, conn.Log, e, contract.StopEvent{}) })
+	case "stop":
+		var e contract.StopEvent
+		if err = json.Unmarshal(data, &e); err != nil {
+			return err
+		}
+		return r.enqueue(ctx, e.Session, e.Seq, func() error { return b.take(ctx, conn.Log, contract.SpawnEvent{}, e) })
+	case "agent":
+		var e contract.AgentEvent
+		if err = json.Unmarshal(data, &e); err != nil {
+			return err
+		}
+		return r.enqueue(ctx, e.Session, e.Seq, func() error { return b.agentEvent(ctx, conn, e) })
 	case "message":
 		var e contract.MessageEvent
 		if err = json.Unmarshal(data, &e); err != nil {

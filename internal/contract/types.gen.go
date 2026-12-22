@@ -61,6 +61,10 @@ type HelloRequest struct {
 	Amesh        HelloRequestAmesh      `json:"amesh"`
 	ClaudeCode   HelloRequestClaudeCode `json:"claudeCode"`
 	Capabilities []string               `json:"capabilities"`
+	Spawn        *SpawnOffer            `json:"spawn,omitempty"`
+}
+type SpawnOffer struct {
+	Projects []string `json:"projects"`
 }
 type Settings struct {
 	HeartbeatMs         int64 `json:"heartbeatMs"`
@@ -100,16 +104,21 @@ type HelloResponse struct {
 	Limits      Limits               `json:"limits"`
 	ServerTime  Ms                   `json:"serverTime"`
 }
+type SessionRegisterRequestSpawn struct {
+	ID UUID    `json:"id"`
+	By Address `json:"by"`
+}
 type SessionRegisterRequest struct {
-	Epoch      Epoch  `json:"epoch"`
-	SessionID  string `json:"sessionId"`
-	Name       string `json:"name"`
-	NameSource string `json:"nameSource"`
-	Project    string `json:"project"`
-	Status     string `json:"status"`
-	Entrypoint string `json:"entrypoint"`
-	ClaudeCode string `json:"claudeCode"`
-	StartedAt  Ms     `json:"startedAt"`
+	Epoch      Epoch                        `json:"epoch"`
+	SessionID  string                       `json:"sessionId"`
+	Name       string                       `json:"name"`
+	NameSource string                       `json:"nameSource"`
+	Project    string                       `json:"project"`
+	Status     string                       `json:"status"`
+	Entrypoint string                       `json:"entrypoint"`
+	ClaudeCode string                       `json:"claudeCode"`
+	StartedAt  Ms                           `json:"startedAt"`
+	Spawn      *SessionRegisterRequestSpawn `json:"spawn,omitempty"`
 }
 type SessionInfoStatus string
 type SessionInfo struct {
@@ -120,6 +129,7 @@ type SessionInfo struct {
 	Machine      MachineName       `json:"machine"`
 	Status       SessionInfoStatus `json:"status"`
 	RegisteredAt Ms                `json:"registeredAt"`
+	SpawnedBy    *Address          `json:"spawnedBy,omitempty"`
 }
 type SessionRegisterResponse struct {
 	Session SessionInfo `json:"session"`
@@ -132,6 +142,7 @@ type HeartbeatRequest struct {
 	Epoch    Epoch                          `json:"epoch"`
 	Cursor   int64                          `json:"cursor"`
 	Sessions []HeartbeatRequestSessionsItem `json:"sessions"`
+	Spawn    *SpawnOffer                    `json:"spawn,omitempty"`
 }
 type HeartbeatResponse struct {
 	Unknown    []SessionKey `json:"unknown"`
@@ -160,17 +171,25 @@ type SessionEndResponse struct {
 	Dropped int64                     `json:"dropped"`
 }
 type Peer struct {
-	Address  Address      `json:"address"`
-	Kind     Kind         `json:"kind"`
-	Name     string       `json:"name"`
-	Machine  *MachineName `json:"machine"`
-	Project  *string      `json:"project"`
-	Status   PeerStatus   `json:"status"`
-	LastSeen *Ms          `json:"lastSeen"`
+	Address   Address      `json:"address"`
+	Kind      Kind         `json:"kind"`
+	Name      string       `json:"name"`
+	Machine   *MachineName `json:"machine"`
+	Project   *string      `json:"project"`
+	Status    PeerStatus   `json:"status"`
+	LastSeen  *Ms          `json:"lastSeen"`
+	SpawnedBy *Address     `json:"spawnedBy,omitempty"`
+}
+type MachineOfferStatus string
+type MachineOffer struct {
+	Name     MachineName        `json:"name"`
+	Status   MachineOfferStatus `json:"status"`
+	Projects []string           `json:"projects"`
 }
 type PeersResponse struct {
-	Peers      []Peer `json:"peers"`
-	ServerTime Ms     `json:"serverTime"`
+	Peers      []Peer          `json:"peers"`
+	Machines   *[]MachineOffer `json:"machines,omitempty"`
+	ServerTime Ms              `json:"serverTime"`
 }
 type SendRequestFrom struct {
 	Session SessionKey `json:"session"`
@@ -230,6 +249,16 @@ type IdleReport struct {
 	Session SessionKey `json:"session"`
 	At      Ms         `json:"at"`
 }
+type AgentReport struct {
+	Kind    string       `json:"kind"`
+	ID      UUID         `json:"id"`
+	State   string       `json:"state"`
+	Reason  *AgentReason `json:"reason"`
+	Message *string      `json:"message"`
+	Known   []string     `json:"known"`
+	Kept    *string      `json:"kept"`
+	At      Ms           `json:"at"`
+}
 type Report = json.RawMessage
 type ReportsRequest struct {
 	Epoch   Epoch    `json:"epoch"`
@@ -242,6 +271,45 @@ type ReportsResponseResultsItem struct {
 }
 type ReportsResponse struct {
 	Results []ReportsResponseResultsItem `json:"results"`
+}
+type SpawnRequestFrom struct {
+	Session SessionKey `json:"session"`
+}
+type SpawnRequest struct {
+	Epoch    Epoch            `json:"epoch"`
+	ID       UUID             `json:"id"`
+	From     SpawnRequestFrom `json:"from"`
+	Machine  MachineName      `json:"machine"`
+	Project  string           `json:"project"`
+	Name     string           `json:"name"`
+	Model    *string          `json:"model"`
+	Brief    string           `json:"brief"`
+	FromMode *FromMode        `json:"fromMode"`
+}
+type StopRequestFrom struct {
+	Session SessionKey `json:"session"`
+}
+type StopRequest struct {
+	Epoch   Epoch           `json:"epoch"`
+	ID      UUID            `json:"id"`
+	From    StopRequestFrom `json:"from"`
+	Address AddressInput    `json:"address"`
+}
+type AgentState string
+type AgentReason string
+type AgentResultOp string
+type AgentResult struct {
+	ID      UUID          `json:"id"`
+	Op      AgentResultOp `json:"op"`
+	State   AgentState    `json:"state"`
+	Address *Address      `json:"address"`
+	Reason  *AgentReason  `json:"reason"`
+	Message *string       `json:"message"`
+	Known   []string      `json:"known"`
+	Kept    *string       `json:"kept"`
+}
+type AgentResponse struct {
+	Result AgentResult `json:"result"`
 }
 type EndpointEventPeer struct {
 	Address Address `json:"address"`
@@ -312,6 +380,40 @@ type IdleEvent struct {
 	Session SessionKey `json:"session"`
 	Peer    Address    `json:"peer"`
 	At      Ms         `json:"at"`
+}
+type SpawnEvent struct {
+	Kind      string      `json:"kind"`
+	Seq       int64       `json:"seq"`
+	ID        UUID        `json:"id"`
+	Launcher  EndpointRef `json:"launcher"`
+	Project   string      `json:"project"`
+	Name      string      `json:"name"`
+	Model     *string     `json:"model"`
+	CreatedAt Ms          `json:"createdAt"`
+	ExpiresAt Ms          `json:"expiresAt"`
+}
+type StopEvent struct {
+	Kind      string     `json:"kind"`
+	Seq       int64      `json:"seq"`
+	ID        UUID       `json:"id"`
+	Session   SessionKey `json:"session"`
+	CreatedAt Ms         `json:"createdAt"`
+	ExpiresAt Ms         `json:"expiresAt"`
+}
+type AgentEventOp string
+type AgentEvent struct {
+	Kind    string       `json:"kind"`
+	Seq     int64        `json:"seq"`
+	Session SessionKey   `json:"session"`
+	ID      UUID         `json:"id"`
+	Op      AgentEventOp `json:"op"`
+	State   AgentState   `json:"state"`
+	Address *Address     `json:"address"`
+	Reason  *AgentReason `json:"reason"`
+	Message *string      `json:"message"`
+	Known   []string     `json:"known"`
+	Kept    *string      `json:"kept"`
+	At      Ms           `json:"at"`
 }
 type StatusEvent struct {
 	Kind   string `json:"kind"`
@@ -411,6 +513,27 @@ type HookInputPreToolUse struct {
 	ToolInput      *map[string]any `json:"tool_input,omitempty"`
 	ToolUseID      *string         `json:"tool_use_id,omitempty"`
 }
+type HookInputStop struct {
+	HookEventName        string            `json:"hook_event_name"`
+	SessionID            string            `json:"session_id"`
+	TranscriptPath       *string           `json:"transcript_path,omitempty"`
+	Cwd                  *string           `json:"cwd,omitempty"`
+	PermissionMode       *string           `json:"permission_mode,omitempty"`
+	StopHookActive       *bool             `json:"stop_hook_active,omitempty"`
+	LastAssistantMessage *string           `json:"last_assistant_message,omitempty"`
+	BackgroundTasks      *[]map[string]any `json:"background_tasks,omitempty"`
+	SessionCrons         *[]map[string]any `json:"session_crons,omitempty"`
+}
+type HookInputStopFailure struct {
+	HookEventName        string  `json:"hook_event_name"`
+	SessionID            string  `json:"session_id"`
+	TranscriptPath       *string `json:"transcript_path,omitempty"`
+	Cwd                  *string `json:"cwd,omitempty"`
+	PermissionMode       *string `json:"permission_mode,omitempty"`
+	Error                string  `json:"error"`
+	ErrorDetails         *string `json:"error_details,omitempty"`
+	LastAssistantMessage *string `json:"last_assistant_message,omitempty"`
+}
 type HookInput = json.RawMessage
 type HookOutputPreToolUseHookSpecificOutput struct {
 	HookEventName            string `json:"hookEventName"`
@@ -488,7 +611,18 @@ type DaemonStatus struct {
 }
 type LaneID = string
 type McpListPeersArguments struct {
-	Filter *string `json:"filter,omitempty"`
+	Filter   *string `json:"filter,omitempty"`
+	Projects *bool   `json:"projects,omitempty"`
+}
+type McpSpawnAgentArguments struct {
+	Project string  `json:"project"`
+	Name    string  `json:"name"`
+	Brief   string  `json:"brief"`
+	Machine *string `json:"machine,omitempty"`
+	Model   *string `json:"model,omitempty"`
+}
+type McpStopAgentArguments struct {
+	Address string `json:"address"`
 }
 type McpSendMessageArguments struct {
 	To      string  `json:"to"`
@@ -504,17 +638,25 @@ type McpListPeersResultYou struct {
 	Machine MachineName `json:"machine"`
 }
 type McpListPeersResultPeersItem struct {
-	Name     Address    `json:"name"`
-	Kind     Kind       `json:"kind"`
-	Machine  *string    `json:"machine"`
-	Project  *string    `json:"project"`
-	Status   PeerStatus `json:"status"`
-	LastSeen *string    `json:"last_seen"`
+	Name      Address    `json:"name"`
+	Kind      Kind       `json:"kind"`
+	Machine   *string    `json:"machine"`
+	Project   *string    `json:"project"`
+	Status    PeerStatus `json:"status"`
+	LastSeen  *string    `json:"last_seen"`
+	SpawnedBy *Address   `json:"spawned_by,omitempty"`
+}
+type McpListPeersResultMachinesItemStatus string
+type McpListPeersResultMachinesItem struct {
+	Name     MachineName                          `json:"name"`
+	Status   McpListPeersResultMachinesItemStatus `json:"status"`
+	Projects *[]string                            `json:"projects,omitempty"`
 }
 type McpListPeersResult struct {
-	You   McpListPeersResultYou         `json:"you"`
-	Peers []McpListPeersResultPeersItem `json:"peers"`
-	Stale *string                       `json:"stale,omitempty"`
+	You      McpListPeersResultYou             `json:"you"`
+	Peers    []McpListPeersResultPeersItem     `json:"peers"`
+	Machines *[]McpListPeersResultMachinesItem `json:"machines,omitempty"`
+	Stale    *string                           `json:"stale,omitempty"`
 }
 type McpSendResult struct {
 	Accepted bool       `json:"accepted"`
@@ -523,6 +665,20 @@ type McpSendResult struct {
 	Note     *string    `json:"note,omitempty"`
 	Reason   *string    `json:"reason,omitempty"`
 	Known    *[]Address `json:"known,omitempty"`
+}
+type McpSpawnAgentResult struct {
+	Started bool      `json:"started"`
+	Address *Address  `json:"address,omitempty"`
+	Note    *string   `json:"note,omitempty"`
+	Reason  *string   `json:"reason,omitempty"`
+	Known   *[]string `json:"known,omitempty"`
+}
+type McpStopAgentResult struct {
+	Stopped bool     `json:"stopped"`
+	Address *Address `json:"address,omitempty"`
+	Note    *string  `json:"note,omitempty"`
+	Kept    *string  `json:"kept,omitempty"`
+	Reason  *string  `json:"reason,omitempty"`
 }
 type McpSendToParentResult struct {
 	Accepted bool    `json:"accepted"`
@@ -612,95 +768,119 @@ type EnvelopeVector struct {
 }
 
 const (
-	PeerStatusIdle                     PeerStatus                 = "idle"
-	PeerStatusBusy                     PeerStatus                 = "busy"
-	PeerStatusOffline                  PeerStatus                 = "offline"
-	KindAgent                          Kind                       = "agent"
-	KindSession                        Kind                       = "session"
-	KindCodex                          Kind                       = "codex"
-	KindAgy                            Kind                       = "agy"
-	ErrorCodeBadRequest                ErrorCode                  = "bad_request"
-	ErrorCodeBadBody                   ErrorCode                  = "bad_body"
-	ErrorCodeEmptyText                 ErrorCode                  = "empty_text"
-	ErrorCodeSlashCommand              ErrorCode                  = "slash_command"
-	ErrorCodeBadAddress                ErrorCode                  = "bad_address"
-	ErrorCodeBadCursor                 ErrorCode                  = "bad_cursor"
-	ErrorCodeBadSignature              ErrorCode                  = "bad_signature"
-	ErrorCodeUnknownMachine            ErrorCode                  = "unknown_machine"
-	ErrorCodeStaleTimestamp            ErrorCode                  = "stale_timestamp"
-	ErrorCodeReplayed                  ErrorCode                  = "replayed"
-	ErrorCodeMachineRevoked            ErrorCode                  = "machine_revoked"
-	ErrorCodeNotMember                 ErrorCode                  = "not_member"
-	ErrorCodeNotAParty                 ErrorCode                  = "not_a_party"
-	ErrorCodeNotFound                  ErrorCode                  = "not_found"
-	ErrorCodeNotRunning                ErrorCode                  = "not_running"
-	ErrorCodeUnknownSession            ErrorCode                  = "unknown_session"
-	ErrorCodeUnknownEndpoint           ErrorCode                  = "unknown_endpoint"
-	ErrorCodeAmbiguous                 ErrorCode                  = "ambiguous"
-	ErrorCodeIDConflict                ErrorCode                  = "id_conflict"
-	ErrorCodeHopLimit                  ErrorCode                  = "hop_limit"
-	ErrorCodeQueueFull                 ErrorCode                  = "queue_full"
-	ErrorCodeMachineInUse              ErrorCode                  = "machine_in_use"
-	ErrorCodeSuperseded                ErrorCode                  = "superseded"
-	ErrorCodeTooLarge                  ErrorCode                  = "too_large"
-	ErrorCodeProtocol                  ErrorCode                  = "protocol"
-	ErrorCodeUpgradeRequired           ErrorCode                  = "upgrade_required"
-	ErrorCodeRateLimited               ErrorCode                  = "rate_limited"
-	ErrorCodeInternal                  ErrorCode                  = "internal"
-	ErrorCodeUnavailable               ErrorCode                  = "unavailable"
-	SessionInfoStatusIdle              SessionInfoStatus          = "idle"
-	SessionInfoStatusBusy              SessionInfoStatus          = "busy"
-	SessionInfoStatusOffline           SessionInfoStatus          = "offline"
-	SessionInfoStatusEnded             SessionInfoStatus          = "ended"
-	SessionEndRequestReasonExited      SessionEndRequestReason    = "exited"
-	SessionEndRequestReasonExcluded    SessionEndRequestReason    = "excluded"
-	SessionEndRequestReasonNotHosted   SessionEndRequestReason    = "not_hosted"
-	SendRequestOriginHuman             SendRequestOrigin          = "human"
-	SendRequestOriginPeer              SendRequestOrigin          = "peer"
-	SendRequestOriginUnknown           SendRequestOrigin          = "unknown"
-	DeliveryStateQueued                DeliveryState              = "queued"
-	DeliveryStateSent                  DeliveryState              = "sent"
-	DeliveryStateAccepted              DeliveryState              = "accepted"
-	DeliveryStateHeld                  DeliveryState              = "held"
-	DeliveryStateDelivered             DeliveryState              = "delivered"
-	DeliveryStateDenied                DeliveryState              = "denied"
-	DeliveryStateExpired               DeliveryState              = "expired"
-	DeliveryStateRefused               DeliveryState              = "refused"
-	DeliveryStateDropped               DeliveryState              = "dropped"
-	DeliveryStateUnknown               DeliveryState              = "unknown"
-	DropReasonRateLimited              DropReason                 = "rate-limited"
-	DropReasonQueueFull                DropReason                 = "queue-full"
-	DropReasonDuplicate                DropReason                 = "duplicate"
-	DropReasonHopLoop                  DropReason                 = "hop-loop"
-	DropReasonHopRunaway               DropReason                 = "hop-runaway"
-	DropReasonOversized                DropReason                 = "oversized"
-	DropReasonSessionGone              DropReason                 = "session_gone"
-	DropReasonUnknownSession           DropReason                 = "unknown_session"
-	DropReasonQueueExpired             DropReason                 = "queue_expired"
-	DropReasonEnded                    DropReason                 = "ended"
-	DropReasonInterrupted              DropReason                 = "interrupted"
-	DropReasonRouteFailed              DropReason                 = "route_failed"
-	EndpointEventStateOpen             EndpointEventState         = "open"
-	EndpointEventStateClosed           EndpointEventState         = "closed"
-	LimitEventStoppedDirectionIn       LimitEventStoppedDirection = "in"
-	LimitEventStoppedDirectionOut      LimitEventStoppedDirection = "out"
-	NativeReceiptStatusHeld            NativeReceiptStatus        = "held"
-	NativeReceiptStatusDelivered       NativeReceiptStatus        = "delivered"
-	NativeReceiptStatusDenied          NativeReceiptStatus        = "denied"
-	NativeReceiptStatusExpired         NativeReceiptStatus        = "expired"
-	NativeReceiptStatusDropped         NativeReceiptStatus        = "dropped"
-	NativeReceiptStatusDetailRefused   NativeReceiptStatusDetail  = "refused"
-	NativeReceiptDropReasonRateLimited NativeReceiptDropReason    = "rate-limited"
-	NativeReceiptDropReasonQueueFull   NativeReceiptDropReason    = "queue-full"
-	NativeReceiptDropReasonDuplicate   NativeReceiptDropReason    = "duplicate"
-	NativeReceiptDropReasonHopLoop     NativeReceiptDropReason    = "hop-loop"
-	NativeReceiptDropReasonHopRunaway  NativeReceiptDropReason    = "hop-runaway"
-	LocalErrorErrorNotInSession        LocalErrorError            = "not_in_session"
-	LocalErrorErrorExcluded            LocalErrorError            = "excluded"
-	LocalErrorErrorBadRequest          LocalErrorError            = "bad_request"
-	DaemonStatusHubStateConnected      DaemonStatusHubState       = "connected"
-	DaemonStatusHubStateConnecting     DaemonStatusHubState       = "connecting"
-	DaemonStatusHubStateHalted         DaemonStatusHubState       = "halted"
+	PeerStatusIdle                              PeerStatus                           = "idle"
+	PeerStatusBusy                              PeerStatus                           = "busy"
+	PeerStatusOffline                           PeerStatus                           = "offline"
+	KindAgent                                   Kind                                 = "agent"
+	KindSession                                 Kind                                 = "session"
+	KindCodex                                   Kind                                 = "codex"
+	KindAgy                                     Kind                                 = "agy"
+	ErrorCodeBadRequest                         ErrorCode                            = "bad_request"
+	ErrorCodeBadBody                            ErrorCode                            = "bad_body"
+	ErrorCodeEmptyText                          ErrorCode                            = "empty_text"
+	ErrorCodeSlashCommand                       ErrorCode                            = "slash_command"
+	ErrorCodeBadAddress                         ErrorCode                            = "bad_address"
+	ErrorCodeBadCursor                          ErrorCode                            = "bad_cursor"
+	ErrorCodeBadSignature                       ErrorCode                            = "bad_signature"
+	ErrorCodeUnknownMachine                     ErrorCode                            = "unknown_machine"
+	ErrorCodeStaleTimestamp                     ErrorCode                            = "stale_timestamp"
+	ErrorCodeReplayed                           ErrorCode                            = "replayed"
+	ErrorCodeMachineRevoked                     ErrorCode                            = "machine_revoked"
+	ErrorCodeNotMember                          ErrorCode                            = "not_member"
+	ErrorCodeNotAParty                          ErrorCode                            = "not_a_party"
+	ErrorCodeNotFound                           ErrorCode                            = "not_found"
+	ErrorCodeNotRunning                         ErrorCode                            = "not_running"
+	ErrorCodeUnknownSession                     ErrorCode                            = "unknown_session"
+	ErrorCodeUnknownEndpoint                    ErrorCode                            = "unknown_endpoint"
+	ErrorCodeAmbiguous                          ErrorCode                            = "ambiguous"
+	ErrorCodeIDConflict                         ErrorCode                            = "id_conflict"
+	ErrorCodeHopLimit                           ErrorCode                            = "hop_limit"
+	ErrorCodeQueueFull                          ErrorCode                            = "queue_full"
+	ErrorCodeMachineInUse                       ErrorCode                            = "machine_in_use"
+	ErrorCodeSuperseded                         ErrorCode                            = "superseded"
+	ErrorCodeTooLarge                           ErrorCode                            = "too_large"
+	ErrorCodeProtocol                           ErrorCode                            = "protocol"
+	ErrorCodeUpgradeRequired                    ErrorCode                            = "upgrade_required"
+	ErrorCodeRateLimited                        ErrorCode                            = "rate_limited"
+	ErrorCodeMachineNotFound                    ErrorCode                            = "machine_not_found"
+	ErrorCodeMachineOffline                     ErrorCode                            = "machine_offline"
+	ErrorCodeSpawnUnsupported                   ErrorCode                            = "spawn_unsupported"
+	ErrorCodeNotSpawned                         ErrorCode                            = "not_spawned"
+	ErrorCodeInternal                           ErrorCode                            = "internal"
+	ErrorCodeUnavailable                        ErrorCode                            = "unavailable"
+	SessionInfoStatusIdle                       SessionInfoStatus                    = "idle"
+	SessionInfoStatusBusy                       SessionInfoStatus                    = "busy"
+	SessionInfoStatusOffline                    SessionInfoStatus                    = "offline"
+	SessionInfoStatusEnded                      SessionInfoStatus                    = "ended"
+	SessionEndRequestReasonExited               SessionEndRequestReason              = "exited"
+	SessionEndRequestReasonExcluded             SessionEndRequestReason              = "excluded"
+	SessionEndRequestReasonNotHosted            SessionEndRequestReason              = "not_hosted"
+	MachineOfferStatusOnline                    MachineOfferStatus                   = "online"
+	MachineOfferStatusOffline                   MachineOfferStatus                   = "offline"
+	SendRequestOriginHuman                      SendRequestOrigin                    = "human"
+	SendRequestOriginPeer                       SendRequestOrigin                    = "peer"
+	SendRequestOriginUnknown                    SendRequestOrigin                    = "unknown"
+	DeliveryStateQueued                         DeliveryState                        = "queued"
+	DeliveryStateSent                           DeliveryState                        = "sent"
+	DeliveryStateAccepted                       DeliveryState                        = "accepted"
+	DeliveryStateHeld                           DeliveryState                        = "held"
+	DeliveryStateDelivered                      DeliveryState                        = "delivered"
+	DeliveryStateDenied                         DeliveryState                        = "denied"
+	DeliveryStateExpired                        DeliveryState                        = "expired"
+	DeliveryStateRefused                        DeliveryState                        = "refused"
+	DeliveryStateDropped                        DeliveryState                        = "dropped"
+	DeliveryStateUnknown                        DeliveryState                        = "unknown"
+	DropReasonRateLimited                       DropReason                           = "rate-limited"
+	DropReasonQueueFull                         DropReason                           = "queue-full"
+	DropReasonDuplicate                         DropReason                           = "duplicate"
+	DropReasonHopLoop                           DropReason                           = "hop-loop"
+	DropReasonHopRunaway                        DropReason                           = "hop-runaway"
+	DropReasonOversized                         DropReason                           = "oversized"
+	DropReasonSessionGone                       DropReason                           = "session_gone"
+	DropReasonUnknownSession                    DropReason                           = "unknown_session"
+	DropReasonQueueExpired                      DropReason                           = "queue_expired"
+	DropReasonEnded                             DropReason                           = "ended"
+	DropReasonInterrupted                       DropReason                           = "interrupted"
+	DropReasonRouteFailed                       DropReason                           = "route_failed"
+	AgentStatePending                           AgentState                           = "pending"
+	AgentStateStarted                           AgentState                           = "started"
+	AgentStateStopped                           AgentState                           = "stopped"
+	AgentStateFailed                            AgentState                           = "failed"
+	AgentReasonUnknownProject                   AgentReason                          = "unknown_project"
+	AgentReasonNotTrusted                       AgentReason                          = "not_trusted"
+	AgentReasonLimit                            AgentReason                          = "limit"
+	AgentReasonLaunchFailed                     AgentReason                          = "launch_failed"
+	AgentReasonStopFailed                       AgentReason                          = "stop_failed"
+	AgentReasonLauncherGone                     AgentReason                          = "launcher_gone"
+	AgentReasonNotStarted                       AgentReason                          = "not_started"
+	AgentReasonTimedOut                         AgentReason                          = "timed_out"
+	AgentResultOpSpawn                          AgentResultOp                        = "spawn"
+	AgentResultOpStop                           AgentResultOp                        = "stop"
+	EndpointEventStateOpen                      EndpointEventState                   = "open"
+	EndpointEventStateClosed                    EndpointEventState                   = "closed"
+	LimitEventStoppedDirectionIn                LimitEventStoppedDirection           = "in"
+	LimitEventStoppedDirectionOut               LimitEventStoppedDirection           = "out"
+	AgentEventOpSpawn                           AgentEventOp                         = "spawn"
+	AgentEventOpStop                            AgentEventOp                         = "stop"
+	NativeReceiptStatusHeld                     NativeReceiptStatus                  = "held"
+	NativeReceiptStatusDelivered                NativeReceiptStatus                  = "delivered"
+	NativeReceiptStatusDenied                   NativeReceiptStatus                  = "denied"
+	NativeReceiptStatusExpired                  NativeReceiptStatus                  = "expired"
+	NativeReceiptStatusDropped                  NativeReceiptStatus                  = "dropped"
+	NativeReceiptStatusDetailRefused            NativeReceiptStatusDetail            = "refused"
+	NativeReceiptDropReasonRateLimited          NativeReceiptDropReason              = "rate-limited"
+	NativeReceiptDropReasonQueueFull            NativeReceiptDropReason              = "queue-full"
+	NativeReceiptDropReasonDuplicate            NativeReceiptDropReason              = "duplicate"
+	NativeReceiptDropReasonHopLoop              NativeReceiptDropReason              = "hop-loop"
+	NativeReceiptDropReasonHopRunaway           NativeReceiptDropReason              = "hop-runaway"
+	LocalErrorErrorNotInSession                 LocalErrorError                      = "not_in_session"
+	LocalErrorErrorExcluded                     LocalErrorError                      = "excluded"
+	LocalErrorErrorBadRequest                   LocalErrorError                      = "bad_request"
+	DaemonStatusHubStateConnected               DaemonStatusHubState                 = "connected"
+	DaemonStatusHubStateConnecting              DaemonStatusHubState                 = "connecting"
+	DaemonStatusHubStateHalted                  DaemonStatusHubState                 = "halted"
+	McpListPeersResultMachinesItemStatusOnline  McpListPeersResultMachinesItemStatus = "online"
+	McpListPeersResultMachinesItemStatusOffline McpListPeersResultMachinesItemStatus = "offline"
 )
 
 func DefaultSettings() Settings {

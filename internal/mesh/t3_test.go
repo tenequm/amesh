@@ -104,7 +104,7 @@ func TestT3Membership(t *testing.T) {
 	if err = b.restore(t.Context()); err != nil || b.members[key].idleSince != m.idleSince {
 		t.Fatalf("restore idle deadline: %v", err)
 	}
-	dir, err := b.ListPeers(t.Context(), registry.Session{}, "")
+	dir, err := b.ListPeers(t.Context(), registry.Session{}, "", false)
 	if err != nil || len(dir.Peers) != 1 || dir.Peers[0].Status != "idle" || dir.Peers[0].Name != m.address {
 		t.Fatalf("idle directory %v: %v", dir, err)
 	}

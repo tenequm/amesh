@@ -184,7 +184,7 @@ func TestDirectoryAndSend(t *testing.T) {
 	local.Name, local.Project = "helper", "demo"
 	*r = testRegistry{s, local}
 	b.members[local.Key.MeshKey()] = member{session: local, hosted: true, address: "helper@demo:mac"}
-	dir, err := b.ListPeers(t.Context(), s, "")
+	dir, err := b.ListPeers(t.Context(), s, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestDirectoryMergesLiveLocalMembers(t *testing.T) {
 	}
 	check := func(filter string, names ...string) {
 		t.Helper()
-		dir, err := b.ListPeers(t.Context(), caller, filter)
+		dir, err := b.ListPeers(t.Context(), caller, filter, false)
 		if err != nil {
 			t.Fatal(err)
 		}

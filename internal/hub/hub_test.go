@@ -716,3 +716,98 @@ func TestReportRetryStopsAtLogChange(t *testing.T) {
 		}
 	})
 }
+
+func TestForbiddenNetworkReleasesConnection(t *testing.T) {
+	for _, tc := range []struct {
+		method, route, body string
+		drop                bool
+	}{
+		{"GET", "/peers", `{"error":"not_member","message":"The network path is not allowed."}`, true},
+		{"GET", "/peers", `{"error":"not_member","message":"Not a member."}`, false},
+		{"PUT", "/sessions/123-00000000", "forbidden", true},
+		{"POST", "/heartbeat", "forbidden", true},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			peers := make(chan string, 2)
+			srv := hubtest.New(t, map[string]http.HandlerFunc{tc.method + " /peer" + tc.route: func(w http.ResponseWriter, r *http.Request) {
+				peers <- r.RemoteAddr
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}})
+			c := enrolled(t, srv.URL)
+			for range 2 {
+				if _, err := rpc[struct{}](t.Context(), c, tc.method, tc.route, nil); err == nil {
+					t.Fatal("expected 403")
+				}
+			}
+			first := <-peers
+			if (first != <-peers) != tc.drop {
+				t.Fatal("wrong connection reuse")
+			}
+		})
+	}
+}
+
+func TestSpawnIDConflict(t *testing.T) {
+	id := example[contract.SpawnRequest](t, "spawnRequest")
+	srv := hubtest.New(t, map[string]http.HandlerFunc{
+		"POST /peer/hello": hubtest.Reply(t, "helloResponse"),
+		"POST /peer/spawns": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.SpawnRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID != id.ID {
+				t.Error("wrong request identity")
+			}
+			if req.Brief != id.Brief {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"id_conflict","message":"different brief"}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(contract.AgentResponse{Result: contract.AgentResult{ID: req.ID, State: "pending"}})
+		},
+	})
+	c := enrolled(t, srv.URL)
+	if _, err := c.Hello(t.Context(), contract.HelloRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if resp, err := c.Spawn(t.Context(), id); err != nil || resp.Result.ID != id.ID {
+			t.Fatal("replay", err)
+		}
+	}
+	other := id
+	other.Brief = "another task"
+	if _, err := c.Spawn(t.Context(), other); !hasCode(err, http.StatusConflict, contract.ErrorCodeIDConflict) {
+		t.Fatal("wrong conflict", err)
+	}
+}
+
+func TestHeartbeatSendsOnlyAChangedOffer(t *testing.T) {
+	beats := make(chan contract.HeartbeatRequest, 1)
+	srv := hubtest.New(t, map[string]http.HandlerFunc{
+		"POST /peer/hello": hubtest.Reply(t, "helloResponse"),
+		"POST /peer/heartbeat": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.HeartbeatRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			beats <- req
+			_, _ = io.WriteString(w, "{}")
+		},
+	})
+	c := enrolled(t, srv.URL)
+	offer := &contract.SpawnOffer{Projects: []string{"app"}}
+	c.SpawnOffer = func() *contract.SpawnOffer { return offer }
+	if _, err := c.Hello(t.Context(), contract.HelloRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, projects := range [][]string{{"app"}, {"app", "site"}, {"app", "site"}} {
+		changed := len(projects) != len(offer.Projects)
+		offer = &contract.SpawnOffer{Projects: projects}
+		if _, err := c.Heartbeat(t.Context(), contract.HeartbeatRequest{Spawn: offer}); err != nil {
+			t.Fatal(err)
+		}
+		if req := <-beats; (req.Spawn != nil) != changed {
+			t.Fatal("wrong offer in heartbeat", projects)
+		}
+	}
+}

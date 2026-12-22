@@ -134,15 +134,27 @@ func (c *Client) enqueue(req contract.SendRequest, peer, name string, reply chan
 		if old.From != req.From || old.Text != req.Text || !sameTarget(old.To.Address, req.To.Address) || !sameTarget(old.To.Endpoint, req.To.Endpoint) {
 			return "", ErrIDConflict
 		}
-		c.waiters[v.Ticket] = append(c.waiters[v.Ticket], reply)
+		if reply != nil {
+			c.waiters[v.Ticket] = append(c.waiters[v.Ticket], reply)
+		}
 		return v.Ticket, nil
 	}
 	e := entry{Peer: peer, Name: name, Ticket: crand.Text(), Base: c.cfg.HubURL, Log: log, At: time.Now().UnixMilli(), Request: req}
 	if err = c.writeQueue(append(q, e)); err != nil {
 		return "", err
 	}
-	c.waiters[e.Ticket] = append(c.waiters[e.Ticket], reply)
+	if reply != nil {
+		c.waiters[e.Ticket] = append(c.waiters[e.Ticket], reply)
+	}
 	return e.Ticket, nil
+}
+
+func (c *Client) QueueAnswer(req contract.SendRequest, ep contract.EndpointRef) error {
+	_, err := c.enqueue(req, ep.Peer, ep.Name, nil)
+	if err == nil {
+		c.signalOutbox()
+	}
+	return err
 }
 
 func (c *Client) Send(ctx context.Context, req contract.SendRequest) (contract.SendResponse, error) {

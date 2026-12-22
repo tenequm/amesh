@@ -211,6 +211,9 @@ func (m *Manager) send(ctx context.Context, path string, line []byte, before fun
 
 func (d Delivery) replyTrailer() string {
 	name := envelope.NormalizeName(d.Message.FromName)
+	if d.FromLauncher {
+		return "(amesh: from " + name + ", which launched you. This turn's final message goes back to " + name + " automatically, so do not also send it with send_message.)"
+	}
 	if name == "" || strings.ContainsFunc(name, func(r rune) bool { return r > '~' }) {
 		name = "The sender"
 	}
@@ -408,7 +411,7 @@ func (m *Manager) DeliverNotice(ctx context.Context, d Delivery, source NoticeSo
 		return errors.New("missing notice source")
 	}
 	switch source.Kind {
-	case "delivery", "limit", "idle", "outbox":
+	case "delivery", "limit", "idle", "outbox", "agent":
 	default:
 		return errors.New("invalid notice kind")
 	}
@@ -424,7 +427,7 @@ func (m *Manager) DeliverNotice(ctx context.Context, d Delivery, source NoticeSo
 		body = fmt.Sprintf("your message to %s was not sent: this machine could not reach the hub for 24 hours.", peer)
 	case "outbox_replaced":
 		body = fmt.Sprintf("your message to %s was not sent: the hub was replaced before it got there.", peer)
-	case "limit":
+	case "limit", "agent":
 		body = detail
 	case "idle":
 		body = peer + " finished the turn your message started and is idle."

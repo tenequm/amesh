@@ -86,24 +86,27 @@ func (b *Backend) connectivity(err error) {
 	}
 }
 
-func (b *Backend) directory(ctx context.Context) []contract.Peer {
+func (b *Backend) directory(ctx context.Context) ([]contract.Peer, []contract.MachineOffer) {
 	b.mu.RLock()
 	cached := slices.Clone(b.peers)
 	revision := b.directoryVersion
 	synchronized := b.synchronized
 	b.mu.RUnlock()
-	if synchronized || len(cached) > 0 {
-		return cached
+	if !b.SpawnEnabled() && (synchronized || len(cached) > 0) {
+		return cached, nil
 	}
 	res, err := b.client.Peers(ctx)
 	b.connectivity(err)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err == nil && revision == b.directoryVersion {
+	if err == nil && revision == b.directoryVersion && !synchronized {
 		b.peers = res.Peers
 		b.directoryVersion++
 	}
-	return slices.Clone(b.peers)
+	if err == nil && res.Machines != nil {
+		return slices.Clone(b.peers), *res.Machines
+	}
+	return slices.Clone(b.peers), nil
 }
 
 func haltReason(err error) string {
@@ -142,7 +145,11 @@ func (b *Backend) reachablePeers(ctx context.Context, caller registry.Key, machi
 		if s.Agy {
 			kind = contract.KindAgy
 		}
-		locals[m.address] = contract.Peer{Address: m.address, Kind: kind, Machine: &host, Project: &project, Status: status(s)}
+		var by *string
+		if a, ok := b.agent(key); ok {
+			by = &a.Launcher.Peer
+		}
+		locals[m.address] = contract.Peer{SpawnedBy: by, Address: m.address, Kind: kind, Machine: &host, Project: &project, Status: status(s)}
 	}
 	peers := make([]contract.Peer, 0, len(cached)+len(locals))
 	for _, p := range cached {
@@ -169,7 +176,7 @@ func (b *Backend) machineName(conn contract.HelloResponse) string {
 	return cmp.Or(b.cfg.MachineName, "local")
 }
 
-func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string) (mcpserver.Directory, error) {
+func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string, projects bool) (mcpserver.Directory, error) {
 	s = b.boundSession(s)
 	conn, halt := b.client.Connection()
 	machine := b.machineName(conn)
@@ -180,11 +187,29 @@ func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter stri
 	}
 	out := mcpserver.Directory{You: mcpserver.Identity{Name: name, Project: s.Project, Machine: machine}, Peers: []mcpserver.Peer{}}
 	project, host, _ := strings.Cut(strings.TrimPrefix(filter, "@"), ":")
-	for _, p := range b.reachablePeers(ctx, s.Key, machine, b.directory(ctx)) {
+	cached, machines := b.directory(ctx)
+	if b.SpawnEnabled() {
+		list := []contract.McpListPeersResultMachinesItem{}
+		add := func(name string, status contract.MachineOfferStatus, names []string) {
+			row := contract.McpListPeersResultMachinesItem{Name: name, Status: contract.McpListPeersResultMachinesItemStatus(status)}
+			if projects {
+				row.Projects = &names
+			}
+			list = append(list, row)
+		}
+		add(machine, "online", b.offer().Projects)
+		for _, other := range machines {
+			if other.Name != machine {
+				add(other.Name, other.Status, other.Projects)
+			}
+		}
+		out.Machines = &list
+	}
+	for _, p := range b.reachablePeers(ctx, s.Key, machine, cached) {
 		if filter != "" && (value(p.Project) != project || host != "" && value(p.Machine) != host) {
 			continue
 		}
-		row := mcpserver.Peer{Name: p.Address, Kind: p.Kind, Machine: p.Machine, Project: p.Project, Status: p.Status}
+		row := mcpserver.Peer{SpawnedBy: p.SpawnedBy, Name: p.Address, Kind: p.Kind, Machine: p.Machine, Project: p.Project, Status: p.Status}
 		if p.LastSeen != nil {
 			stamp := time.UnixMilli(*p.LastSeen).UTC().Format(time.RFC3339)
 			row.LastSeen = &stamp
@@ -248,7 +273,7 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !viaT3(s), err
+	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != ""), err
 }
 
 func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
@@ -266,7 +291,7 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 		s = m.bindProcess(s)
 		return s, s.MeshKey() == key && b.eligible(s), nil
 	}
-	if m.session.T3ThreadID != "" && b.eligible(m.session) && m.withinIdleTTL() {
+	if (m.session.LaunchSession != "" || m.session.T3ThreadID != "" && m.withinIdleTTL()) && b.eligible(m.session) {
 		m.markIdle()
 		return m.session, true, nil
 	}
@@ -274,6 +299,10 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 }
 
 func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target member, senderAddress, message string, hopLimit int64) (mcpserver.SendResult, error) {
+	return b.sendLocalID(ctx, s, target, senderAddress, message, hopLimit, uuid.NewString())
+}
+
+func (b *Backend) sendLocalID(ctx context.Context, s registry.Session, target member, senderAddress, message string, hopLimit int64, id string) (mcpserver.SendResult, error) {
 	receiver, ok, err := b.targetSession(ctx, target.session.MeshKey())
 	if err != nil {
 		return mcpserver.SendResult{}, err
@@ -293,7 +322,6 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	if hops >= hopLimit {
 		return refused(fmt.Sprintf("Conversation paused after %d messages. A human turn resets the limit.", hops), nil), nil
 	}
-	id := uuid.NewString()
 	from := envelope.Address(s.SocketPath)
 	if s.Threaded() {
 		from, err = b.nativeThreadAddress(s)
@@ -307,6 +335,8 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	switch {
 	case err != nil:
 		slog.Warn("message delivery failed", "to", target.address, "error", err)
+	case receiver.LaunchSession != "":
+		queued, err = b.deliverAgent(ctx, receiver, d, s.MeshKey())
 	case receiver.Threaded() || viaT3(receiver):
 		queued, err = b.writeThread(ctx, receiver, d)
 	default:

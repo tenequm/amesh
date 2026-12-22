@@ -8,10 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 type Config struct {
+	SpawnRoots       []string
+	SpawnMax         int
+	ClaudeBin        string
 	StateDir         string
 	SocketPath       string
 	ClaudeConfigDirs []string
@@ -24,6 +28,7 @@ type Config struct {
 }
 
 type Flags struct {
+	spawnRoots, spawnMax, claudeBin                                                 string
 	codexHomes                                                                      *string
 	stateDir, socketPath, configDirs, exclude, machineName, hubURL, codexBin, t3Bin string
 }
@@ -49,6 +54,9 @@ func Bind(fs *flag.FlagSet) *Flags {
 		return nil
 	})
 	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery: a command name looked up in PATH, or an absolute or ~/ path")
+	bind(&f.spawnRoots, "spawn-roots", "AMESH_SPAWN_ROOTS", "", "colon-separated project roots for launched agents (empty disables launching)")
+	bind(&f.spawnMax, "spawn-max", "AMESH_SPAWN_MAX", "5", "maximum running agents")
+	bind(&f.claudeBin, "claude-bin", "AMESH_CLAUDE_BIN", "claude", "Claude Code CLI for launched agents")
 	bind(&f.t3Bin, "t3-bin", "AMESH_T3_BIN", "t3", "T3 Code CLI for idle thread delivery: a command name looked up in PATH, or an absolute or ~/ path")
 	bind(&f.exclude, "exclude", "AMESH_EXCLUDE", "", "colon-separated mesh exclusion roots (empty for none)")
 	bind(&f.machineName, "machine-name", "AMESH_MACHINE_NAME", "", "enrolled machine name")
@@ -128,6 +136,17 @@ func (f *Flags) Resolve() (Config, error) {
 	}
 	if c.T3Bin, err = command(f.t3Bin); err != nil {
 		return Config{}, fmt.Errorf("t3-bin: %w", err)
+	}
+	if c.ClaudeBin, err = command(f.claudeBin); err != nil {
+		return Config{}, fmt.Errorf("claude-bin: %w", err)
+	}
+	if c.SpawnMax, err = strconv.Atoi(f.spawnMax); err != nil || c.SpawnMax < 1 {
+		return Config{}, errors.New("spawn-max must be a positive integer")
+	}
+	if f.spawnRoots != "" {
+		if c.SpawnRoots, err = paths(f.spawnRoots); err != nil {
+			return Config{}, fmt.Errorf("spawn-roots: %w", err)
+		}
 	}
 	if f.exclude != "" {
 		if c.ExcludeRoots, err = paths(f.exclude); err != nil {

@@ -47,7 +47,9 @@ func HumanPrompt(prompt string) bool {
 	return !strings.HasPrefix(prompt, "<cross-session-message") && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
 }
 
+// Launch records keep sessions on disk under these field names, so a rename loses agents on upgrade.
 type Session struct {
+	LaunchSession   string
 	T3ThreadID      string
 	Codex, Agy      bool
 	AgyExe, AgyData string
@@ -59,6 +61,9 @@ type Session struct {
 }
 
 func (s Session) MeshKey() string {
+	if s.LaunchSession != "" {
+		return threadKey("bg\x00" + s.LaunchSession)
+	}
 	if s.T3ThreadID != "" {
 		return threadKey("t3\x00" + s.T3ThreadID)
 	}
@@ -394,7 +399,7 @@ func checkInbox(s Session) error {
 
 type permissionClass struct{ start, mode string }
 
-func (r *Registry) RecordPermissionMode(key Key, permission string) {
+func (r *Registry) RecordPermissionMode(key Key, permission string) string {
 	mode := "prompting"
 	if permission == "bypassPermissions" {
 		mode = "bypass"
@@ -402,6 +407,7 @@ func (r *Registry) RecordPermissionMode(key Key, permission string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.modes[key.PID] = permissionClass{key.ProcStart, mode}
+	return mode
 }
 
 func (r *Registry) withMode(s Session) Session {

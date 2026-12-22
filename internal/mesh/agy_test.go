@@ -99,7 +99,7 @@ func TestAgyLocalMessageAndReply(t *testing.T) {
 	*r = testRegistry{native, s}
 	connect(t, b, native)
 	connect(t, b, s)
-	dir, err := b.ListPeers(t.Context(), native, "")
+	dir, err := b.ListPeers(t.Context(), native, "", false)
 	if err != nil || len(dir.Peers) != 1 || dir.Peers[0].Name != "worker@demo:mac" || dir.Peers[0].Kind != contract.KindAgy {
 		t.Fatal(dir, err)
 	}

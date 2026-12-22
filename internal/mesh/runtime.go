@@ -43,6 +43,7 @@ func (b *Backend) Start(parent context.Context, store *state.Store, socketDir st
 	}
 	b.store = store
 	b.socketDir = socketDir
+	b.client.SpawnOffer = b.offer
 	if err = b.restore(parent); err != nil {
 		return nil, errors.Join(err, store.Close())
 	}
@@ -67,6 +68,7 @@ func (b *Backend) Start(parent context.Context, store *state.Store, socketDir st
 	ctx, cancel := context.WithCancel(parent)
 	b.ctx = ctx
 	var workers sync.WaitGroup
+	workers.Go(func() { b.runAgentWork(ctx) })
 	for _, watcher := range b.threads {
 		workers.Go(func() { watcher.Watch(ctx) })
 	}
