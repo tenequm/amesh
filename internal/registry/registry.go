@@ -47,6 +47,7 @@ func HumanPrompt(prompt string) bool {
 	return !strings.HasPrefix(prompt, "<cross-session-message") && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
 }
 
+// Launch records keep sessions on disk under these field names, so a rename loses agents on upgrade.
 type Session struct {
 	LaunchSession   string
 	T3ThreadID      string

@@ -129,6 +129,7 @@ type SessionInfo struct {
 	Machine      MachineName       `json:"machine"`
 	Status       SessionInfoStatus `json:"status"`
 	RegisteredAt Ms                `json:"registeredAt"`
+	SpawnedBy    *Address          `json:"spawnedBy,omitempty"`
 }
 type SessionRegisterResponse struct {
 	Session SessionInfo `json:"session"`

@@ -236,7 +236,7 @@ func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, 
 	switch {
 	case !exists:
 		reason = "unknown_project"
-		detail = fmt.Sprintf("%s has no project %q. It launches agents in: %s.", b.machineName(conn), e.Project, strings.Join(known, ", "))
+		detail = fmt.Sprintf("%s has no project %q that agents can be launched in.", b.machineName(conn), e.Project)
 	case folder == "":
 		reason = "not_trusted"
 		detail = fmt.Sprintf("Claude Code on %s does not trust %q yet. Its owner has to run claude there once and accept the trust prompt.", b.machineName(conn), e.Project)

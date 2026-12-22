@@ -6,7 +6,7 @@
 openapi: "3.2.0"
 info:
   title: amesh peer messaging hub
-  version: 1.0.0-draft.2026-11-19-a2
+  version: 1.0.0-draft.2026-12-22-a6
   summary: nanoclaw's /peer API for amesh daemons, the amesh daemon's local socket, and the Claude Code frames they mirror.
   description: |-
     The wire contract of the peer messaging hub (spec.md D28, "contract first"), peer protocol 1.
@@ -1164,6 +1164,7 @@ components:
           enum: [idle, busy, offline, ended]
           x-amesh-open: true
         registeredAt: {$ref: '#/components/schemas/Ms'}
+        spawnedBy: {$ref: '#/components/schemas/Address', description: 'The launcher; only for an agent launched through the mesh (A6).'}
     SessionRegisterResponse:
       type: object
       required: [session]
@@ -2425,8 +2426,8 @@ components:
           c3n-MHUOLraqLSy4lX8rIw
           deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQCFiEl6nRAdLXMYsPmF546Nn01nHeY-QQBnRCClR4Vs9gIgGUqgB2g9gfc73C5ik_DTTkTe3z3wbt3NsoZ36szHqOo
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIQCFiEl6nRAdLXMYsPmF546Nn01nHeY-QQBnRCClR4Vs9gIgGUqgB2g9gfc73C5ik_DTTkTe3z3wbt3NsoZ36szHqOo
+        signature: MEUCIQC9kwtLjRMsawMWKiIfxZXxnWW2ovFF1s6K55qdDWTFpwIgHu28bc0aox18d-wXT-x3J2vE3AFOHiecTGhmMJb9-M4
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIQC9kwtLjRMsawMWKiIfxZXxnWW2ovFF1s6K55qdDWTFpwIgHu28bc0aox18d-wXT-x3J2vE3AFOHiecTGhmMJb9-M4
         signatureValid: true
     sigEventsConnect:
       summary: 'Valid, GET /peer/events'
@@ -2450,8 +2451,8 @@ components:
           gDZl6DWT3atXh6Z_x2AT1A
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQDWuxGqkmdS8OyEgvmeSx8VwbyE_J0Zh7ZhVOWqkhKgvgIgO_pHPB7KxeKQicPWwp6aESFAwqNqH5qRz8zxJ3jhBn0
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIQDWuxGqkmdS8OyEgvmeSx8VwbyE_J0Zh7ZhVOWqkhKgvgIgO_pHPB7KxeKQicPWwp6aESFAwqNqH5qRz8zxJ3jhBn0
+        signature: MEUCIHyhXxGc_XO5i8aFaDG5KaLd9FbvM4m8WxHgVQFVsTUwAiEArtTAM0XtE6Te2HcGmjlVOca2-l7-qUHI5PQRdRNFaRY
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIHyhXxGc_XO5i8aFaDG5KaLd9FbvM4m8WxHgVQFVsTUwAiEArtTAM0XtE6Te2HcGmjlVOca2-l7-qUHI5PQRdRNFaRY
         signatureValid: true
     sigGetPeersFilter:
       summary: 'Valid, GET /peer/peers with a filter'
@@ -2475,8 +2476,8 @@ components:
           4eIavNJcFsJcPJOWdcqsfg
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEQCIDO0eG6sKkbKDi-3LhGVukGbVo0mcshU683H0a0E6BF2AiA42M1nVBXcXfB37lpO6qeXlXCDDjRen1tNqmHlZWZw2g
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEQCIDO0eG6sKkbKDi-3LhGVukGbVo0mcshU683H0a0E6BF2AiA42M1nVBXcXfB37lpO6qeXlXCDDjRen1tNqmHlZWZw2g
+        signature: MEUCIGMZ2j-dPfLp6rhYHRVnLLurGoWr4R-fPH1WgwWJnlNgAiEAvDu9wQJ-4aKXIcTcFvj1UGu5oIrTdY72_Js_J1-kSP4
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIGMZ2j-dPfLp6rhYHRVnLLurGoWr4R-fPH1WgwWJnlNgAiEAvDu9wQJ-4aKXIcTcFvj1UGu5oIrTdY72_Js_J1-kSP4
         signatureValid: true
     sigPostMessage:
       summary: 'Valid, POST /peer/messages'
@@ -2500,8 +2501,8 @@ components:
           f302A6d7AdJeQ4Xd1umgBQ
           76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEQCIF9BWBFnJlOUaKkM587lftqDHsq5vHBWek-zq0g9eUsAAiA4-G2j0XFDHwm17dK25FU04TtYRtRnOFQqzPGW_yyQMA
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEQCIF9BWBFnJlOUaKkM587lftqDHsq5vHBWek-zq0g9eUsAAiA4-G2j0XFDHwm17dK25FU04TtYRtRnOFQqzPGW_yyQMA
+        signature: MEUCIG2eaPM_dl_05FODwYkxRTnQIeYGFGESdaixf_xPXL-qAiEAsGJ8yiPBpfuqaKdm7pvZJ7hkX51KLqqFanqejSeuM3E
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIG2eaPM_dl_05FODwYkxRTnQIeYGFGESdaixf_xPXL-qAiEAsGJ8yiPBpfuqaKdm7pvZJ7hkX51KLqqFanqejSeuM3E
         signatureValid: true
     sigBadChangedBody:
       summary: 'Tampered body, must not verify'
@@ -2525,8 +2526,8 @@ components:
           agYlKuRtFDQDhynLE0sM7g
           316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQCy8dEJEakVgp-XZVki_pUTC1n4vMvptTGxSM31RLVvAQIgXe02NsYLMMSaK-VAkuEXkvr1CIQNWJYUCNQaEFH3CQk
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCIQCy8dEJEakVgp-XZVki_pUTC1n4vMvptTGxSM31RLVvAQIgXe02NsYLMMSaK-VAkuEXkvr1CIQNWJYUCNQaEFH3CQk
+        signature: MEUCICJxczWZkzOSVou3ZjMxLWpmUrRKIFXqIpDX3QI6rH-oAiEAsq-nJVelCx_6ZPHnvV0ufE4jDjtEdrnMoY5RJNheOtU
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCICJxczWZkzOSVou3ZjMxLWpmUrRKIFXqIpDX3QI6rH-oAiEAsq-nJVelCx_6ZPHnvV0ufE4jDjtEdrnMoY5RJNheOtU
         signatureValid: false
         note: Signed over the original body hash; the header carries the changed body hash, so the signature does not verify.
     envAgentMessage:
@@ -3015,7 +3016,7 @@ components:
             id: 5a7d1c3e-9f20-4b86-a4c7-1e8b3f6d0a92
             state: failed
             reason: unknown_project
-            message: 'server has no project "serach". It launches agents in: backend, search, site.'
+            message: server has no project "serach" that agents can be launched in.
             known: ["backend", "search", "site"]
             kept: null
             at: 1795089602300
@@ -3112,7 +3113,7 @@ components:
         state: failed
         address: null
         reason: unknown_project
-        message: 'server has no project "serach". It launches agents in: backend, search, site.'
+        message: server has no project "serach" that agents can be launched in.
         known: ["backend", "search", "site"]
         kept: null
         at: 1795089660000
@@ -4357,7 +4358,7 @@ components:
       x-amesh-schema: McpSpawnAgentResult
       dataValue:
         started: false
-        reason: 'server has no project "serach". It launches agents in: backend, search, site.'
+        reason: server has no project "serach" that agents can be launched in.
         known: ["backend", "search", "site"]
     mcpSpawnStillStarting:
       summary: 'timed_out: the launch was taken but has not finished'
