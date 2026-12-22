@@ -28,13 +28,13 @@ func unsupportedHub(client string) string {
 }
 
 type asking struct {
-	Client  string `json:"client,omitzero"`
 	ID      string `json:"id"`
 	At      int64  `json:"at"`
 	Session string `json:"session,omitzero"`
 	Machine string `json:"machine,omitzero"`
 	Name    string `json:"name,omitzero"`
 	Address string `json:"address,omitzero"`
+	Client  string `json:"client,omitzero"` // Empty for Claude Code.
 }
 
 func (b *Backend) reportAgent(ctx context.Context, log string, result contract.AgentResult) (bool, error) {
@@ -219,7 +219,7 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 			if h.Body.Error == contract.ErrorCodeMachineNotFound || h.Body.Error == contract.ErrorCodeSpawnUnsupported {
 				_, machines := b.directory(ctx)
 				for _, m := range machines {
-					if q.Client == "" || q.Client == "claude" || m.Clients != nil && slices.Contains(*m.Clients, contract.SpawnClient(q.Client)) {
+					if q.Client == "" || m.Clients != nil && slices.Contains(*m.Clients, contract.SpawnClient(q.Client)) {
 						result.Known = append(result.Known, m.Name)
 					}
 				}
@@ -265,12 +265,15 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	conn, _ := b.client.Connection()
 	caller, ok := b.member(s.MeshKey())
 	machine := cmp.Or(value(in.Machine), b.machineName(conn))
-	q := asking{ID: uuid.NewString(), Session: s.MeshKey(), Machine: machine, Name: in.Name, Client: value(in.Client)}
+	q := asking{ID: uuid.NewString(), Session: s.MeshKey(), Machine: machine, Name: in.Name}
+	if c := value(in.Client); c != "claude" {
+		q.Client = c
+	}
 	var result contract.AgentResult
 	switch text := strings.TrimSpace(in.Brief); {
 	case !ok:
 		result = failed("This session cannot launch agents.")
-	case (q.Client == "codex" || q.Client == "agy") && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
+	case q.Client != "" && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
 		result = failed(unsupportedHub(q.Client))
 	case text == "":
 		result = failed("Enter a brief.")
@@ -280,8 +283,8 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 		result = failed("The brief is too large.")
 	default:
 		var client *contract.SpawnClient
-		if c := value(in.Client); c != "" && c != "claude" {
-			client = new(contract.SpawnClient(c))
+		if q.Client != "" {
+			client = new(contract.SpawnClient(q.Client))
 		}
 		local := machine == b.machineName(conn)
 		var unanswered uint64
