@@ -2,6 +2,7 @@ package control
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tenequm/amesh/internal/contract"
@@ -127,24 +129,105 @@ type inputBlock struct {
 }
 
 func readInput(ctx context.Context, in io.Reader, requests <-chan struct{}, blocks chan<- inputBlock) {
-	buf := make([]byte, 32*1024)
+	lines := bufio.NewReader(in)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-requests:
 		}
-		n, err := in.Read(buf)
+		line, err := lines.ReadBytes('\n')
 		select {
 		case <-ctx.Done():
 			return
-		case blocks <- inputBlock{buf[:n], err}:
+		case blocks <- inputBlock{line, err}:
 		}
 		if err != nil {
 			return
 		}
 	}
 }
+
+// openRequests holds requests that the daemon has not answered. It maps the decoded id, because the
+// daemon may encode an id differently in its answer, to the id as the client wrote it.
+type openRequests struct {
+	mu  sync.Mutex
+	ids map[any]json.RawMessage
+}
+
+type rpcFrame struct {
+	ID     json.RawMessage `json:"id"`
+	Method string          `json:"method"`
+	Params struct {
+		RequestID json.RawMessage `json:"requestId"`
+	} `json:"params"`
+}
+
+func requestID(raw json.RawMessage) any {
+	var id any
+	_ = json.Unmarshal(raw, &id)
+	switch id.(type) {
+	case string, float64:
+		return id
+	}
+	return nil
+}
+
+func (o *openRequests) sent(line []byte) {
+	var f rpcFrame
+	if json.Unmarshal(line, &f) != nil {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	switch {
+	case f.Method == "notifications/cancelled":
+		delete(o.ids, requestID(f.Params.RequestID))
+	case f.Method != "":
+		id := requestID(f.ID)
+		if id == nil {
+			return
+		}
+		if o.ids == nil {
+			o.ids = map[any]json.RawMessage{}
+		}
+		o.ids[id] = f.ID
+	}
+}
+
+func (o *openRequests) received(line []byte) {
+	var f rpcFrame
+	if json.Unmarshal(line, &f) != nil || f.Method != "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	delete(o.ids, requestID(f.ID))
+}
+
+// fail answers every open request with an error, because the next daemon connection knows nothing of them.
+func (o *openRequests) fail(ctx context.Context, out io.Writer) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var answers bytes.Buffer
+	for _, id := range o.ids {
+		fmt.Fprintf(&answers, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":%q}}`+"\n", id, lostRequest)
+	}
+	clear(o.ids)
+	if answers.Len() == 0 {
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := out.Write(answers.Bytes()); done <- err }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+const lostRequest = "The connection to the amesh daemon was lost before it answered. The request may still have taken effect, so do not assume that it failed."
 
 func Pipe(ctx context.Context, socket string, args []string, in io.Reader, out io.Writer) error {
 	conn, err := initialDial(ctx, func(ctx context.Context) (*bufferedConn, error) { return dialPipe(ctx, socket, args, false) })
@@ -157,10 +240,14 @@ func Pipe(ctx context.Context, socket string, args []string, in io.Reader, out i
 	blocks := make(chan inputBlock)
 	go readInput(ctx, in, requests, blocks)
 	needInput := true
+	var open openRequests
 	for {
-		eof, copyErr := forward(ctx, conn, requests, blocks, out, &needInput)
+		eof, copyErr := forward(ctx, conn, requests, blocks, out, &needInput, &open)
 		if copyErr != nil || eof {
 			return copyErr
+		}
+		if err = open.fail(ctx, out); err != nil {
+			return mcpserver.IgnorePeerClose(err)
 		}
 		conn, err = redial(ctx, func(ctx context.Context) (*bufferedConn, error) { return dialPipe(ctx, socket, args, true) })
 		if err != nil {
@@ -169,25 +256,30 @@ func Pipe(ctx context.Context, socket string, args []string, in io.Reader, out i
 	}
 }
 
-type outputWriter struct {
-	dest io.Writer
-	err  error
-}
-
-func (w *outputWriter) Write(p []byte) (int, error) {
-	n, err := w.dest.Write(p)
-	if err == nil && n < len(p) {
-		err = io.ErrShortWrite
+// copyLines forwards whole lines only, so a daemon that dies mid-line cannot corrupt the next one.
+func copyLines(out io.Writer, conn *bufferedConn, open *openRequests) error {
+	lines := bufio.NewReader(conn)
+	for {
+		line, err := lines.ReadBytes('\n')
+		if err != nil {
+			return nil //nolint:nilerr // A lost daemon connection is not an output error: Pipe reconnects.
+		}
+		open.received(line)
+		n, err := out.Write(line)
+		if err == nil && n < len(line) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			return err
+		}
 	}
-	w.err = err
-	return n, err
 }
 
-func forward(ctx context.Context, conn *bufferedConn, requests chan<- struct{}, blocks <-chan inputBlock, out io.Writer, needInput *bool) (bool, error) {
+func forward(ctx context.Context, conn *bufferedConn, requests chan<- struct{}, blocks <-chan inputBlock, out io.Writer, needInput *bool, open *openRequests) (bool, error) {
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	done := make(chan error, 1)
-	go func() { w := outputWriter{dest: out}; _, _ = io.Copy(&w, conn); done <- w.err }()
+	go func() { done <- copyLines(out, conn, open) }()
 	defer conn.Close()
 	waitOutput := func() error {
 		select {
@@ -208,6 +300,7 @@ func forward(ctx context.Context, conn *bufferedConn, requests chan<- struct{}, 
 		case outputErr := <-done:
 			return outputErr != nil, errors.Join(ctx.Err(), mcpserver.IgnorePeerClose(outputErr))
 		case block := <-blocks:
+			open.sent(block.data)
 			_, writeErr := conn.Write(block.data)
 			if block.err != nil {
 				inputErr := mcpserver.IgnorePeerClose(block.err)
