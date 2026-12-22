@@ -16,6 +16,7 @@ type Config struct {
 	SpawnRoots       []string
 	SpawnMax         int
 	ClaudeBin        string
+	AgyBin           string
 	StateDir         string
 	SocketPath       string
 	ClaudeConfigDirs []string
@@ -28,7 +29,7 @@ type Config struct {
 }
 
 type Flags struct {
-	spawnRoots, spawnMax, claudeBin                                                 string
+	spawnRoots, spawnMax, claudeBin, agyBin                                         string
 	codexHomes                                                                      *string
 	stateDir, socketPath, configDirs, exclude, machineName, hubURL, codexBin, t3Bin string
 }
@@ -56,6 +57,7 @@ func Bind(fs *flag.FlagSet) *Flags {
 	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery and launched agents: a command name looked up in PATH, or an absolute or ~/ path")
 	bind(&f.spawnRoots, "spawn-roots", "AMESH_SPAWN_ROOTS", "", "colon-separated project roots for launched agents (empty disables launching)")
 	bind(&f.spawnMax, "spawn-max", "AMESH_SPAWN_MAX", "5", "maximum running agents")
+	bind(&f.agyBin, "agy-bin", "AMESH_AGY_BIN", "agy", "Antigravity CLI for launched agents")
 	bind(&f.claudeBin, "claude-bin", "AMESH_CLAUDE_BIN", "claude", "Claude Code CLI for launched agents")
 	bind(&f.t3Bin, "t3-bin", "AMESH_T3_BIN", "t3", "T3 Code CLI for idle thread delivery: a command name looked up in PATH, or an absolute or ~/ path")
 	bind(&f.exclude, "exclude", "AMESH_EXCLUDE", "", "colon-separated mesh exclusion roots (empty for none)")
@@ -136,6 +138,9 @@ func (f *Flags) Resolve() (Config, error) {
 	}
 	if c.T3Bin, err = command(f.t3Bin); err != nil {
 		return Config{}, fmt.Errorf("t3-bin: %w", err)
+	}
+	if c.AgyBin, err = command(f.agyBin); err != nil {
+		return Config{}, fmt.Errorf("agy-bin: %w", err)
 	}
 	if c.ClaudeBin, err = command(f.claudeBin); err != nil {
 		return Config{}, fmt.Errorf("claude-bin: %w", err)

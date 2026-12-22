@@ -98,8 +98,15 @@ func (b *Backend) offer() *contract.SpawnOffer {
 	}
 	_, names := b.projects()
 	offer := &contract.SpawnOffer{Projects: names}
+	clients := []contract.SpawnClient{"claude"}
 	if b.offersCodex() {
-		offer.Clients = &[]contract.SpawnClient{"claude", "codex"}
+		clients = append(clients, "codex")
+	}
+	if b.offersAgy() {
+		clients = append(clients, "agy")
+	}
+	if len(clients) > 1 {
+		offer.Clients = &clients
 	}
 	return offer
 }

@@ -492,7 +492,7 @@ func (c *Client) Status(s *contract.DaemonStatus) error {
 }
 
 // ErrSpawnClients means that the connected hub would drop the client of a launch and start Claude Code instead.
-var ErrSpawnClients = errors.New("the hub does not support launching Codex agents")
+var ErrSpawnClients = errors.New("the hub does not support choosing the client of an agent")
 
 // ErrNoHello means that a launch was not repeated, because the hub did not answer a new hello.
 var ErrNoHello = errors.New("the hub did not renew its connection")

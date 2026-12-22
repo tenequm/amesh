@@ -282,7 +282,7 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != "" || s.Codex), err
+	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != "" || s.Threaded()), err
 }
 
 func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
@@ -292,7 +292,7 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 	if !ok {
 		return registry.Session{}, false, nil
 	}
-	if m.session.Codex && m.session.LaunchSession != "" {
+	if m.session.Threaded() && m.session.LaunchSession != "" {
 		return m.session, true, nil
 	}
 	s, err := b.sessions.Resolve(ctx, m.session.PID)
@@ -374,10 +374,10 @@ func (b *Backend) sendLocalID(ctx context.Context, s registry.Session, target me
 			return refused("Could not queue a turn for "+target.address+": "+err.Error(), nil), nil
 		}
 		return refused("The message could not be written to "+target.address+".", nil), nil
+	case queued && receiver.Threaded() && receiver.LaunchSession != "":
+		note = "Sent to " + target.address + ". It joins the running turn, or starts one if the agent is idle."
 	case queued && receiver.Agy && !viaT3(receiver):
 		note = "Queued for " + target.address + ". It arrives with the next model call of that session."
-	case queued && receiver.Codex && receiver.LaunchSession != "":
-		note = "Sent to " + target.address + ". It joins the running turn, or starts one if the agent is idle."
 	case queued:
 		note = "Queued for the next idle turn of " + target.address + "."
 	}

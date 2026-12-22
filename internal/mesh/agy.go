@@ -131,13 +131,21 @@ func (b *Backend) wakeHeldAgy(ctx context.Context) {
 	}
 }
 
-// DeliverHeld removes the messages only after write succeeds, so a crash repeats a message instead of losing it.
+// DeliverHeld removes the messages, or marks those of a launched agent as taken, only after write succeeds, so a crash repeats a message instead of losing it.
 func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) error {
 	if b.store == nil || !b.eligible(s) {
 		return os.ErrNotExist
 	}
-	key := s.MeshKey()
 	b.mu.Lock()
+	a, managed := b.agyProcessLocked(s.Key)
+	if managed {
+		if !a.open() || !a.Turn || s.SessionID != a.Session.SessionID {
+			b.mu.Unlock()
+			return nil
+		}
+		s = a.Session
+	}
+	key := s.MeshKey()
 	taken := b.delivering[key]
 	b.delivering[key] = true
 	b.mu.Unlock()
@@ -149,6 +157,23 @@ func (b *Backend) DeliverHeld(s registry.Session, write func([]string) error) er
 		delete(b.delivering, key)
 		b.mu.Unlock()
 	}()
+	if managed {
+		var texts []string
+		for _, d := range a.Held[a.Taken:] {
+			text, err := d.ThreadText()
+			if err != nil {
+				return err
+			}
+			texts = append(texts, text)
+		}
+		if len(texts) == 0 {
+			return nil
+		}
+		if err := write(texts); err != nil {
+			return err
+		}
+		return b.update(a.ID, func(v *launch) { v.Taken += len(texts) })
+	}
 	held := b.store.Held(key)
 	if len(held) == 0 {
 		return nil

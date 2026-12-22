@@ -38,7 +38,7 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.StateDir != "/home/test/.local/state/amesh" || c.SocketPath != c.StateDir+"/amesh.sock" ||
-		!slices.Equal(c.ClaudeConfigDirs, []string{"/home/test/.claude"}) || !slices.Equal(c.CodexHomes, []string{"/home/test/.codex"}) || len(c.ExcludeRoots) != 0 || c.HubURL != "" || c.T3Bin != "t3" || c.ClaudeBin != "claude" || c.SpawnMax != 5 || len(c.SpawnRoots) != 0 {
+		!slices.Equal(c.ClaudeConfigDirs, []string{"/home/test/.claude"}) || !slices.Equal(c.CodexHomes, []string{"/home/test/.codex"}) || len(c.ExcludeRoots) != 0 || c.HubURL != "" || c.T3Bin != "t3" || c.ClaudeBin != "claude" || c.AgyBin != "agy" || c.SpawnMax != 5 || len(c.SpawnRoots) != 0 {
 		t.Fatalf("unexpected paths: %+v", c)
 	}
 }

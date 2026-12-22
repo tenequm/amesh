@@ -170,7 +170,7 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		d.Log = ""
 		d.Session = ""
 	}
-	if s.Codex && s.LaunchSession != "" {
+	if s.Threaded() && s.LaunchSession != "" {
 		var held bool
 		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error {
 			var e error

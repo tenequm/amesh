@@ -74,6 +74,14 @@ func (b *Backend) boundSession(s registry.Session) registry.Session {
 func (b *Backend) SessionKey(s registry.Session) string { return b.boundSession(s).MeshKey() }
 
 func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
+	if s.Agy {
+		if a, ok := b.agyProcessLocked(s.Key); ok {
+			if m, member := b.members[a.Session.MeshKey()]; member && a.Session.SessionID == s.SessionID {
+				return m.session
+			}
+			return s
+		}
+	}
 	if s.Codex {
 		return s
 	}
@@ -111,7 +119,7 @@ func (b *Backend) persist(key string, m member) error {
 		}
 		a.Address = m.address
 		a.Last = m.last
-		if a.codex() {
+		if a.threaded() {
 			return b.saveLocked(a)
 		}
 		if !m.idleSince.IsZero() && a.State == "running" {
@@ -238,6 +246,14 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if s.Agy {
+		if a, ok := b.agyProcessLocked(s.Key); ok {
+			if !a.open() || a.Session.SessionID == "" || a.Session.SessionID != s.SessionID {
+				return nil, errors.New("wrong agy conversation")
+			}
+			return pipe{func() {}}, nil
+		}
+	}
 	if s.Codex {
 		if _, managed := b.managedLaunchLocked(s.SessionID); managed {
 			return nil, errors.New("thread already hosted by launch")
@@ -566,7 +582,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	if a, ok := b.agentLocked(key); ok && !a.open() {
 		return nil, nil
 	}
-	if m.session.Codex && m.session.LaunchSession != "" {
+	if m.session.Threaded() && m.session.LaunchSession != "" {
 		changed := m.statusChanged
 		m.statusChanged = false
 		b.members[key] = m
