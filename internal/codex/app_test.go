@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -17,9 +20,9 @@ import (
 
 func TestThreadDeliverySelectsHostAndBindsMetadata(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		hosted, held bool
-	}{{"hosted", true, true}, {"embedded", false, true}, {"unlocked", true, false}} {
+		name                 string
+		hosted, held, shared bool
+	}{{"hosted", true, true, false}, {"embedded", false, true, false}, {"unlocked", true, false, false}, {"shared", true, true, true}, {"shared embedded", false, true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			const thread = "thread"
 			const id = "message"
@@ -34,6 +37,7 @@ func TestThreadDeliverySelectsHostAndBindsMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			sent := make(chan string, 1)
+			var connections atomic.Int32
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				ws, e := websocket.Accept(w, r, nil)
 				if e != nil {
@@ -41,6 +45,7 @@ func TestThreadDeliverySelectsHostAndBindsMetadata(t *testing.T) {
 					return
 				}
 				defer ws.CloseNow()
+				connections.Add(1)
 				for {
 					var req struct {
 						ID     int
@@ -107,7 +112,14 @@ func TestThreadDeliverySelectsHostAndBindsMetadata(t *testing.T) {
 			server.Listener = ln
 			server.Start()
 			t.Cleanup(server.Close)
-			app := &App{socket: sock}
+			app := New(dir, "")
+			app.socket = sock
+			if tc.shared {
+				watched(t, app)
+				for !app.Connected() {
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			queued, err := app.Deliver(t.Context(), thread, id, "body", func() bool { return tc.held })
 			if !tc.held {
 				if !errors.Is(err, os.ErrNotExist) || len(sent) != 0 {
@@ -115,8 +127,8 @@ func TestThreadDeliverySelectsHostAndBindsMetadata(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || queued == tc.hosted {
-				t.Fatal(queued, err)
+			if err != nil || queued == tc.hosted || connections.Load() != 1 {
+				t.Fatal(queued, err, connections.Load())
 			}
 			select {
 			case method := <-sent:
@@ -175,5 +187,91 @@ func TestQueueFallbackReportsStderr(t *testing.T) {
 	_, err := New(t.TempDir(), bin).Deliver(t.Context(), "thread", "id", "hello", func() bool { return true })
 	if err == nil || !strings.Contains(err.Error(), "codex stderr: not logged in") {
 		t.Fatal(err)
+	}
+}
+
+func watched(t *testing.T, app *App) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); app.Watch(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func TestStoppedDaemonBesideAgent(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, "codex")
+	script := `#!/bin/sh
+if [ "$2" = daemon ]; then echo start >> "$CODEX_HOME/starts"; exit 1; fi
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r request
+echo '{"id":2,"result":{}}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	app := New(home, bin)
+	app.Manage("agent")
+	watched(t, app)
+	starts := func() int {
+		raw, err := os.ReadFile(filepath.Join(home, "starts"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return strings.Count(string(raw), "start")
+	}
+	for !app.Absent() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	queued, err := app.Deliver(t.Context(), "thread", "id", "hello", func() bool { return true })
+	if err != nil || !queued || starts() != 0 {
+		t.Fatal("ordinary delivery started the daemon or was refused", queued, err)
+	}
+	for range 5 {
+		if err = app.Name(t.Context(), "agent", "worker"); err == nil || !Retry(err) || !strings.Contains(err.Error(), "daemon start") {
+			t.Fatal("start failure hidden", err)
+		}
+	}
+	if starts() != 1 {
+		t.Fatal("failed start repeated without a wait", starts())
+	}
+	if _, err = app.Start(t.Context(), Launch{}); err == nil || starts() != 2 {
+		t.Fatal("a launch must try the start again", err)
+	}
+}
+
+func TestEndedCallKeepsConnection(t *testing.T) {
+	sent := false
+	r := &rpc{send: func(context.Context, any) error { sent = true; return nil }}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.call(ctx, "thread/archive", nil, nil); !errors.Is(err, context.Canceled) || sent {
+		t.Fatal("wrote with an ended context", err)
+	}
+}
+
+func TestRetryClasses(t *testing.T) {
+	for message, want := range map[string]bool{
+		"failed to submit turn input: Superseded":                                    true,
+		"failed to submit turn input: ActiveTurnNotSteerable { turn_kind: Compact }": true,
+		"thread x is closing; retry after the thread is closed":                      true,
+		"thread x already has an active writer":                                      false,
+	} {
+		if Retry(&rpcError{Code: -32603, Message: message}) != want {
+			t.Error(message)
+		}
+	}
+	if !Retry(&rpcError{Code: overloaded}) || Retry(ErrFinal) || Retry(ErrPermissions) || !Retry(ErrDisconnected) {
+		t.Error("wrong class")
+	}
+	for sandbox, want := range map[string]bool{"workspaceWrite": true, "readOnly": true, "dangerFullAccess": false, "externalSandbox": false, "": false} {
+		var res threadResult
+		res.Reviewer = "auto_review"
+		res.Sandbox.Type = sandbox
+		if (res.validate() == nil) != want {
+			t.Error(sandbox)
+		}
 	}
 }

@@ -491,11 +491,48 @@ func (c *Client) Status(s *contract.DaemonStatus) error {
 	return nil
 }
 
-func (c *Client) Spawn(ctx context.Context, req contract.SpawnRequest) (contract.AgentResponse, error) {
-	return retryWrite(ctx, c, "", false, func(epoch int64) (contract.AgentResponse, error) {
+// ErrSpawnClients means that the connected hub would drop the client of a launch and start Claude Code instead.
+var ErrSpawnClients = errors.New("the hub does not support launching Codex agents")
+
+// ErrNoHello means that a launch was not repeated, because the hub did not answer a new hello.
+var ErrNoHello = errors.New("the hub did not renew its connection")
+
+// Spawn repeats a launch for a named client only after a new hello. Epochs outlive a hub restart, so an older hub
+// could otherwise accept the repetition. The caller keeps unanswered, the connection of its last failed attempt, per launch.
+func (c *Client) Spawn(ctx context.Context, req contract.SpawnRequest, unanswered *uint64) (contract.AgentResponse, error) {
+	if req.Client != nil && *unanswered != 0 {
+		if err := c.renew(ctx, *unanswered); err != nil {
+			return contract.AgentResponse{}, errors.Join(ErrNoHello, err)
+		}
+	}
+	resp, err := retryWrite(ctx, c, "", false, func(epoch int64) (contract.AgentResponse, error) {
+		if req.Client != nil {
+			conn, _ := c.Connection()
+			if !slices.Contains(conn.Features, "spawn-clients") {
+				return contract.AgentResponse{}, ErrSpawnClients
+			}
+		}
+		*unanswered = c.helloCount
 		req.Epoch = epoch
 		return rpc[contract.AgentResponse](ctx, c, http.MethodPost, "/spawns", req)
 	})
+	if err == nil {
+		*unanswered = 0
+	}
+	return resp, err
+}
+
+func (c *Client) renew(ctx context.Context, revision uint64) error {
+	c.helloMu.Lock()
+	defer c.helloMu.Unlock()
+	if c.helloCount != revision {
+		return nil
+	}
+	c.mu.Lock()
+	hello := c.hello
+	c.mu.Unlock()
+	_, err := c.helloLocked(ctx, hello)
+	return err
 }
 
 func (c *Client) Stop(ctx context.Context, req contract.StopRequest) (contract.AgentResponse, error) {

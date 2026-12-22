@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ type asking struct {
 	Machine string `json:"machine,omitzero"`
 	Name    string `json:"name,omitzero"`
 	Address string `json:"address,omitzero"`
+	Client  string `json:"client,omitzero"`
 }
 
 func (b *Backend) reportAgent(ctx context.Context, log string, result contract.AgentResult) (bool, error) {
@@ -194,6 +196,13 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 		} else if local {
 			result = failed(err.Error())
 			break
+		} else if errors.Is(err, hub.ErrSpawnClients) {
+			if !possible {
+				result = failed("The hub does not support launching Codex agents.")
+			}
+			break
+		} else if errors.Is(err, hub.ErrNoHello) {
+			slog.Debug("launch not repeated yet", "id", q.ID, "error", err)
 		} else if h, ok := errors.AsType[*hub.HTTPError](err); ok && h.Body.Error != "" && h.Status < 500 && h.Status != 408 && h.Status != 401 && h.Body.Error != "superseded" {
 			if unknownSession(err) && !registered && b.reregister(ctx, q.Session) == nil {
 				registered = true
@@ -203,7 +212,9 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 			if h.Body.Error == contract.ErrorCodeMachineNotFound || h.Body.Error == contract.ErrorCodeSpawnUnsupported {
 				_, machines := b.directory(ctx)
 				for _, m := range machines {
-					result.Known = append(result.Known, m.Name)
+					if q.Client == "" || m.Clients != nil && slices.Contains(*m.Clients, contract.SpawnClient(q.Client)) {
+						result.Known = append(result.Known, m.Name)
+					}
 				}
 			}
 			break
@@ -252,6 +263,8 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	switch text := strings.TrimSpace(in.Brief); {
 	case !ok:
 		result = failed("This session cannot launch agents.")
+	case value(in.Client) == "codex" && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
+		result = failed("The hub does not support launching Codex agents.")
 	case text == "":
 		result = failed("Enter a brief.")
 	case strings.HasPrefix(text, "/"):
@@ -259,14 +272,20 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	case int64(len(in.Brief)) > min(32768, conn.Limits.MaxTextBytes):
 		result = failed("The brief is too large.")
 	default:
+		var client *contract.SpawnClient
+		if c := value(in.Client); c != "" && c != "claude" {
+			client = new(contract.SpawnClient(c))
+			q.Client = c
+		}
 		local := machine == b.machineName(conn)
+		var unanswered uint64
 		result = b.ask(ctx, q, local, func(ctx context.Context) (contract.AgentResponse, error) {
 			if local {
 				launcher := contract.EndpointRef{Peer: caller.address, Name: envelope.NormalizeName(s.Name)}
-				e := contract.SpawnEvent{ID: q.ID, Launcher: launcher, Project: in.Project, Name: in.Name, Model: in.Model}
+				e := contract.SpawnEvent{ID: q.ID, Launcher: launcher, Project: in.Project, Name: in.Name, Client: client, Model: in.Model}
 				return contract.AgentResponse{}, b.acceptLaunch(e, "", q.Session, in.Brief, time.Now().UnixMilli())
 			}
-			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)})
+			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Client: client, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)}, &unanswered)
 		})
 	}
 	if result.State == "started" {

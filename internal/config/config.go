@@ -53,7 +53,7 @@ func Bind(fs *flag.FlagSet) *Flags {
 		f.codexHomes = &homes
 		return nil
 	})
-	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery: a command name looked up in PATH, or an absolute or ~/ path")
+	bind(&f.codexBin, "codex-bin", "AMESH_CODEX_BIN", "codex", "Codex CLI for queued delivery and launched agents: a command name looked up in PATH, or an absolute or ~/ path")
 	bind(&f.spawnRoots, "spawn-roots", "AMESH_SPAWN_ROOTS", "", "colon-separated project roots for launched agents (empty disables launching)")
 	bind(&f.spawnMax, "spawn-max", "AMESH_SPAWN_MAX", "5", "maximum running agents")
 	bind(&f.claudeBin, "claude-bin", "AMESH_CLAUDE_BIN", "claude", "Claude Code CLI for launched agents")

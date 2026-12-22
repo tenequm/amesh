@@ -170,6 +170,18 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		d.Log = ""
 		d.Session = ""
 	}
+	if s.Codex && s.LaunchSession != "" {
+		var held bool
+		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error {
+			var e error
+			held, e = b.deliverAgent(ctx, s, d, "")
+			return e
+		})
+		if held {
+			return nil
+		}
+		return err
+	}
 	if s.Threaded() || viaT3(s) {
 		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, e := b.writeThread(ctx, s, d); return e })
 		if err != nil && (viaT3(s) || s.Agy) && ctx.Err() == nil {

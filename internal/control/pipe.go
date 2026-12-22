@@ -36,7 +36,9 @@ func dialPipe(ctx context.Context, socket string, args []string, reconnect bool)
 
 func upgradePipe(ctx context.Context, socket string, args []string, thread string, reconnect bool) (*bufferedConn, int, error) {
 	q := url.Values{"arg": args}
-	if thread != "" {
+	if launch := os.Getenv("AMESH_LAUNCH"); launch != "" && len(args) == 0 {
+		q.Set("launch", launch)
+	} else if thread != "" {
 		q.Set("t3Thread", thread)
 	}
 	if reconnect {

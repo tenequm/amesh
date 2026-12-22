@@ -123,6 +123,96 @@ func TestCodexPipeRequiresHeldLockAndNewestSibling(t *testing.T) {
 	}
 }
 
+func TestOwnerPipeBesideLaunchedThread(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, writerLocks)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := New(nil, home)
+	agent, owner := uuid.NewString(), uuid.NewString()
+	folder := t.TempDir()
+	cwd := folder
+	r.CodexManaged = func(id string) (string, string) {
+		if id == agent {
+			return "launch", folder
+		}
+		return "", ""
+	}
+	r.CodexLaunch = func(id string) (Session, bool) {
+		return Session{SessionID: id, LaunchSession: id, ConfigDir: home, Codex: true}, true
+	}
+	for _, id := range []string{agent, owner} {
+		f, err := os.Create(filepath.Join(dir, id+".lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+	}
+	child := func() int {
+		cmd := exec.CommandContext(t.Context(), "sleep", "300")
+		cmd.Dir = cwd
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		return cmd.Process.Pid
+	}
+	open := func() *CodexPipe {
+		p := r.OpenCodexPipe(t.Context(), child())
+		if p == nil {
+			t.Fatal("parent lock not recognized")
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	unmarked := open()
+	if s, err := unmarked.Session(t.Context(), ""); err == nil {
+		t.Fatal("agent pipe registered as the owner's thread", s.SessionID)
+	}
+	own := open()
+	if s, err := own.Session(t.Context(), owner); err != nil || s.SessionID != owner || s.LaunchSession != "" {
+		t.Fatal("owner's own pipe refused", err)
+	}
+	if s, err := unmarked.Session(t.Context(), agent); err != nil || s.LaunchSession != agent {
+		t.Fatal("agent call refused", err)
+	}
+	unmarked.Close()
+	var marked *CodexPipe
+	late, opened := child(), make(chan struct{})
+	go func() {
+		defer close(opened)
+		time.Sleep(200 * time.Millisecond)
+		marked = r.OpenCodexAgent(late, "launch")
+	}()
+	replacement := open()
+	if <-opened; marked == nil || replacement.undecided {
+		t.Fatal("agent's returning pipe not awaited")
+	}
+	if s, err := replacement.Session(t.Context(), owner); err != nil || s.SessionID != owner {
+		t.Fatal("replacement pipe refused", err)
+	}
+	replacement.Close()
+	own.Close()
+	beside := open()
+	if s, err := beside.Session(t.Context(), ""); err != nil || s.SessionID != owner {
+		t.Fatal("owner's thread not registered beside a marked agent", err)
+	}
+	beside.Close()
+	marked.Close()
+	cwd = t.TempDir()
+	elsewhere := open()
+	if s, err := elsewhere.Session(t.Context(), ""); err != nil || s.SessionID != owner {
+		t.Fatal("owner's thread in another folder not registered", err)
+	}
+	if len(r.agentPipes) != 0 {
+		t.Fatal("closed agent pipe kept")
+	}
+}
+
 func TestCodexRolloutMatchesDedicatedPeerTurn(t *testing.T) {
 	for _, tc := range []struct {
 		trigger         string

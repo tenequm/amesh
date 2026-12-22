@@ -47,6 +47,8 @@ type threadRow struct {
 
 type CodexPipe struct {
 	registry              *Registry
+	launch                string
+	undecided             bool
 	key                   Key
 	parent                int
 	order                 uint64
@@ -169,6 +171,54 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 	return files, nil
 }
 
+// An agent can initialize MCP before thread/start returns its id. Only tool calls need the binding.
+func (r *Registry) OpenCodexAgent(pid int, launch string) *CodexPipe {
+	parent, start, err := r.lookup(pid)
+	if err != nil || parent <= 1 || r.CodexLaunch == nil {
+		return nil
+	}
+	p := &CodexPipe{registry: r, launch: launch, key: Key{pid, start}, parent: parent}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.agentPipes[p] = true
+	return p
+}
+
+// managed names the launch that a thread belongs to, and its folder.
+func (r *Registry) managed(thread string) (string, string) {
+	if r.CodexManaged == nil || thread == "" {
+		return "", ""
+	}
+	return r.CodexManaged(thread)
+}
+
+func sameDir(left, right string) bool {
+	l, e := os.Stat(left)
+	r, f := os.Stat(right)
+	return e == nil && f == nil && os.SameFile(l, r)
+}
+
+// unmarked reports whether a launch has no pipe that names it. After a restart of amesh all pipes return at once, so it waits for them.
+func (r *Registry) unmarked(ctx context.Context, parent int, launches map[string]bool) bool {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		r.mu.Lock()
+		for pipe := range r.agentPipes {
+			if pipe.parent == parent {
+				delete(launches, pipe.launch)
+			}
+		}
+		r.mu.Unlock()
+		if len(launches) == 0 {
+			return false
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 	parent, start, err := r.lookup(pid)
 	if err != nil || parent <= 1 {
@@ -187,11 +237,26 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 		return nil
 	}
 	cwd := own.cwd
+	candidates := maps.Clone(files.locks)
+	launches := map[string]bool{}
+	for lock := range files.locks {
+		if launch, folder := r.managed(lock.id); launch != "" {
+			delete(candidates, lock)
+			// Codex starts a pipe in the folder of its thread.
+			launches[launch] = sameDir(folder, cwd)
+		}
+	}
+	maps.DeleteFunc(launches, func(_ string, here bool) bool { return !here })
+	undecided := r.unmarked(ctx, parent, launches)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pipeOrder++
 	p := &CodexPipe{registry: r, opened: time.Now(), key: Key{pid, start}, parent: parent, cwd: cwd, order: r.pipeOrder, status: "idle", locks: files.locks, checked: time.Now()}
-	candidates := maps.Clone(files.locks)
+	if undecided {
+		// Codex restarts an agent's pipe without its launch id, so only a call can tell it from the owner's.
+		p.undecided = true
+		return p
+	}
 	for _, sibling := range r.codex {
 		if sibling.parent == parent {
 			delete(candidates, sibling.thread)
@@ -214,6 +279,7 @@ func (p *CodexPipe) Close() {
 	r := p.registry
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	delete(r.agentPipes, p)
 	if r.codex[p.key.PID] == p {
 		delete(r.codex, p.key.PID)
 	}
@@ -235,6 +301,20 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	if err != nil || parent != p.parent || start != p.key.ProcStart {
 		return Session{}, os.ErrNotExist
 	}
+	if launch, _ := r.managed(id); launch != "" {
+		s, ok := r.CodexLaunch(id)
+		if !ok || s.SessionID != id {
+			return Session{}, os.ErrNotExist
+		}
+		files, e := processFiles(ctx, parent, r.lockDirs())
+		if e != nil || !files.locks[threadLock{s.ConfigDir, id}] {
+			return Session{}, os.ErrNotExist
+		}
+		return s, nil
+	}
+	if p.launch != "" {
+		return Session{}, os.ErrNotExist
+	}
 	p.mu.Lock()
 	locks := p.locks
 	stale := fresh || time.Since(p.checked) >= codexRecheck
@@ -252,6 +332,10 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		}
 	}
 	r.mu.Lock()
+	if p.undecided && locks.match("", id).id != "" && id != "" {
+		p.undecided = false
+		r.codex[p.key.PID] = p
+	}
 	if r.codex[p.key.PID] != p {
 		r.mu.Unlock()
 		return Session{}, os.ErrNotExist
@@ -280,7 +364,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		}
 	}
 	r.mu.Unlock()
-	if !visible {
+	if launch, _ := r.managed(thread); !visible || launch != "" {
 		return Session{}, os.ErrNotExist
 	}
 	p.mu.Lock()

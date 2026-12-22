@@ -108,9 +108,12 @@ type Registry struct {
 	agyMu            sync.Mutex
 	command          func(int) (string, []string, error)
 	codex            map[int]*CodexPipe
+	agentPipes       map[*CodexPipe]bool
 	pipeOrder        uint64
 	CodexStatus      func(home, thread string) string
 	CodexComplete    func(string, [32]byte, string)
+	CodexLaunch      func(string) (Session, bool)
+	CodexManaged     func(thread string) (launch, folder string)
 	scanMu           sync.Mutex
 	reported         map[entryPath]string
 	dirs, codexHomes []string
@@ -125,7 +128,7 @@ func ProcessStart(pid int) (string, error) {
 }
 
 func New(configDirs []string, codexHomes ...string) *Registry {
-	return &Registry{agy: make(map[Key]*agyProcess), command: command, codex: make(map[int]*CodexPipe), dirs: slices.Clone(configDirs), codexHomes: slices.Clone(codexHomes), lookup: process, modes: make(map[int]permissionClass)}
+	return &Registry{agy: make(map[Key]*agyProcess), command: command, codex: make(map[int]*CodexPipe), agentPipes: make(map[*CodexPipe]bool), dirs: slices.Clone(configDirs), codexHomes: slices.Clone(codexHomes), lookup: process, modes: make(map[int]permissionClass)}
 }
 
 func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {

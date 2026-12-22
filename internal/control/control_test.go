@@ -44,7 +44,7 @@ func request(t *testing.T, query string) *http.Request {
 }
 
 func TestUpgradeArgumentsAndRefusals(t *testing.T) {
-	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2", "t3Thread=-flag", "t3Thread=a&t3Thread=b", "arg=--parent&arg=x&t3Thread=a"} {
+	for _, q := range []string{"arg=--parnet", "reconnect=0", "reconnect=1&reconnect=1", "arg=--parent&arg=", "unknown=2", "t3Thread=-flag", "t3Thread=a&t3Thread=b", "launch=", "launch=a&launch=b", "launch=a&arg=--parent&arg=x", "arg=--parent&arg=x&t3Thread=a"} {
 		if _, _, err := mode(request(t, q)); err == nil {
 			t.Fatal(q)
 		}
@@ -220,6 +220,92 @@ func TestPipeReportsT3Thread(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("", false)
+}
+
+type agentMesh struct {
+	meshService
+	t *testing.T
+}
+
+func (m agentMesh) Connect(context.Context, registry.Session) (io.Closer, error) {
+	m.t.Error("agent pipe registered a session")
+	return nil, errors.New("unexpected registration")
+}
+
+func (agentMesh) SpawnEnabled() bool { return false }
+
+func (agentMesh) ListPeers(_ context.Context, s registry.Session, _ string, _ bool) (mcpserver.Directory, error) {
+	return mcpserver.Directory{You: mcpserver.Identity{Name: "agent " + s.LaunchSession}}, nil
+}
+
+func TestLaunchedCodexPipe(t *testing.T) {
+	const thread = "00000000-0000-4000-8000-000000000001"
+	const socket = "agent.sock"
+	const childDir = "AMESH_TEST_AGENT_DIR"
+	if dir := os.Getenv(childDir); dir != "" {
+		t.Chdir(dir)
+		conn, err := dialPipe(t.Context(), socket, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if _, err = io.WriteString(conn, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_peers","arguments":{},"_meta":{"threadId":"`+thread+`"}}}
+`); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			line, err := conn.reader.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(line, `"id":2`) {
+				if !strings.Contains(line, "agent "+thread) {
+					t.Fatal("wrong identity", line)
+				}
+				return
+			}
+		}
+	}
+	dir, home := t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	locks := filepath.Join(home, "thread-writer-locks")
+	if err := os.Mkdir(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Create(filepath.Join(locks, thread+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	sessions := registry.New(nil, home)
+	sessions.CodexManaged = func(id string) (string, string) {
+		if id == thread {
+			return "launch", dir
+		}
+		return "", ""
+	}
+	sessions.CodexLaunch = func(id string) (registry.Session, bool) {
+		return registry.Session{SessionID: id, LaunchSession: id, ConfigDir: home, Codex: true}, true
+	}
+	d := daemon{ctx: t.Context(), registry: sessions, mesh: agentMesh{t: t}, lane: admissionLane{}, pipes: make(map[*registration]struct{})}
+	server := http.Server{ConnContext: connContext, ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(d.upgrade)}
+	ln, err := listen(t.Context(), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped; d.work.Wait() })
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestLaunchedCodexPipe$")
+	cmd.Env = append(os.Environ(), childDir+"="+dir, "AMESH_LAUNCH=launch", "GORACE=atexit_sleep_ms=0")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("agent pipe: %v: %s", err, output)
+	}
 }
 
 func TestPipeT3ThreadFallsBackForOlderDaemon(t *testing.T) {

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/tenequm/amesh/internal/codex"
 	"github.com/tenequm/amesh/internal/contract"
 	"github.com/tenequm/amesh/internal/hub"
 	"github.com/tenequm/amesh/internal/registry"
@@ -19,14 +21,40 @@ import (
 	"github.com/tenequm/amesh/internal/state"
 )
 
-// localReply is an answer for a launcher on this machine that is not in its inbox yet.
-type localReply struct {
+// An agentReply stays in the record until handed to the local inbox or the hub outbox.
+type agentReply struct {
 	ID       string `json:"id"`
 	Text     string `json:"text"`
 	FromMode string `json:"fromMode,omitzero"`
+	Failure  bool   `json:"failure,omitzero"`
+}
+
+type agentDriver interface {
+	startAndFind(context.Context, launch) error
+	stopFailedLaunch(context.Context, string) error
+	recoverTurn(context.Context, string) error
+	writeAgent(context.Context, string, relay.Delivery) error
+	stop(context.Context, launch) (string, error)
+}
+
+func (b *Backend) driver(a launch) agentDriver {
+	if a.codex() {
+		return codexAgent{b, b.app(a)}
+	}
+	return b
 }
 
 type launch struct {
+	Loaded         bool            `json:"loaded,omitzero"`
+	ArchivePending bool            `json:"archivePending,omitzero"`
+	LastTurn       string          `json:"lastTurn,omitzero"`
+	ActiveTurn     string          `json:"activeTurn,omitzero"`
+	Pending        string          `json:"pending,omitzero"`
+	Unseen         []submission    `json:"unseen,omitzero"`
+	Resent         map[string]bool `json:"resent,omitzero"`
+	Interrupted    time.Time       `json:"interrupted,omitzero"`
+	Notices        map[string]bool `json:"notices,omitzero"`
+
 	contract.SpawnEvent `json:"spawn"`
 	Socket              string               `json:"socket,omitzero"`
 	State               string               `json:"state,omitzero"`
@@ -50,15 +78,25 @@ type launch struct {
 	Kept                string               `json:"kept,omitzero"`
 	Removed             bool                 `json:"removed,omitzero"`
 	Held                []relay.Delivery     `json:"held,omitzero"`
-	Replies             []localReply         `json:"replies,omitzero"`
+	Replies             []agentReply         `json:"replies,omitzero"`
 	Result              contract.AgentResult `json:"result,omitzero"`
 	Report              bool                 `json:"report,omitzero"`
 	Answers             map[string]int64     `json:"answers,omitzero"`
 }
 
+func (a launch) codex() bool { return value(a.Client) == "codex" }
+
 func (a launch) active() bool {
 	return a.State == "launching" || a.State == "running" || a.State == "idle" || a.State == "closing"
 }
+
+func (a *launch) popHeld() {
+	a.Resent = maps.Clone(a.Resent)
+	delete(a.Resent, a.Held[0].ID)
+	a.Held = a.Held[1:]
+	a.Pending = ""
+}
+
 func (a launch) open() bool          { return a.active() && a.State != "closing" }
 func (a launch) deadline() time.Time { return time.UnixMilli(a.Started).Add(75 * time.Second) }
 
@@ -84,7 +122,12 @@ func (b *Backend) record(id string) launch {
 }
 
 func (b *Backend) saveLocked(a launch) error {
-	if err := b.store.PutAgent(a.ID, a); err != nil {
+	// Older daemons must not try to resume or stop these records with the Claude CLI.
+	var disk any = a
+	if a.codex() {
+		disk = codexRecord{&a}
+	}
+	if err := b.store.PutAgent(a.ID, disk); err != nil {
 		return err
 	}
 	b.agents[a.ID] = a
@@ -116,11 +159,31 @@ func (b *Backend) restoreAgentsLocked(live map[registry.Key]registry.Session) er
 		if err := json.Unmarshal(raw, &a); err != nil { //nolint:musttag // Embedded registry sessions and deliveries retain their internal field names on disk.
 			return err
 		}
+		var wrapper codexRecord
+		if err := json.Unmarshal(raw, &wrapper); err != nil { //nolint:musttag // The wrapped launch uses the same internal session and delivery fields.
+			return err
+		}
+		if wrapper.Agent != nil {
+			a = *wrapper.Agent
+		}
 		if a.State == "launching" {
 			a.Attempted = true
 		}
+		if !a.Interrupted.IsZero() {
+			// Codex may have been down too, so it gets the whole time again.
+			a.Interrupted = time.Now()
+		}
 		b.agents[id] = a
-		if !a.active() || a.Session.PID == 0 {
+		if a.active() && a.codex() && a.Session.SessionID != "" && !a.Removed {
+			if app := b.app(a); app != nil {
+				app.Manage(a.Session.SessionID)
+			}
+			if a.State != "launching" {
+				b.hostCodexLocked(a)
+			}
+			continue
+		}
+		if a.codex() || !a.active() || a.Session.PID == 0 {
 			continue
 		}
 		m := member{session: a.Session, last: a.Last, address: a.Address}
@@ -174,6 +237,9 @@ func (b *Backend) admitAgent(ctx context.Context, s registry.Session) (registry.
 		_, known := b.members[s.Key.MeshKey()]
 		var match launch
 		for _, a := range b.agents {
+			if a.codex() {
+				continue
+			}
 			if a.State == "launching" && a.Session.LaunchSession == "" && !known && sameFolder(a.Folder, s.CWD) {
 				pending = true
 			}
@@ -229,11 +295,19 @@ func (b *Backend) acceptLaunch(e contract.SpawnEvent, log, local, brief string, 
 	var detail string
 	n := 0
 	for _, other := range b.agents {
-		if other.active() && other.State != "idle" {
+		if b.countsTowardLimit(other) {
 			n++
 		}
 	}
 	switch {
+	case value(e.Client) == "codex" && !b.offersCodex():
+		reason = "spawn_unsupported"
+		detail = b.machineName(conn) + " does not launch Codex agents."
+		known = []string{}
+	case e.Client != nil && *e.Client != "codex" && *e.Client != "claude":
+		reason = "spawn_unsupported"
+		detail = "Unsupported agent client."
+		known = []string{}
 	case !exists:
 		reason = "unknown_project"
 		detail = fmt.Sprintf("%s has no project %q that agents can be launched in.", b.machineName(conn), e.Project)
@@ -294,10 +368,11 @@ func (b *Backend) runAgents() {
 		if !a.Ended.IsZero() && time.Since(a.Ended) >= 24*time.Hour && !a.Report && !b.jobs[id] {
 			if err := b.store.PutAgent(id, nil); err == nil {
 				delete(b.agents, id)
+				delete(b.away, id)
 			}
 			continue
 		}
-		if a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
+		if a.ArchivePending || b.codexChanged(a) || a.State == "launching" || a.State == "closing" || a.Report || len(a.Held) > 0 || len(a.Replies) > 0 && !b.launcherAwayLocked(a) || a.Turn && (a.State == "idle" || b.settledLocked(id)) {
 			b.scheduleLocked(id)
 		}
 	}
@@ -307,7 +382,7 @@ func (b *Backend) runAgents() {
 func (b *Backend) settleTurnsLocked() {
 	for id, a := range b.agents {
 		m := b.members[a.Session.MeshKey()]
-		if !a.Turn || a.State != "running" || !m.idleSince.IsZero() || status(m.session) != contract.PeerStatusIdle {
+		if a.codex() || !a.Turn || a.State != "running" || !m.idleSince.IsZero() || status(m.session) != contract.PeerStatusIdle {
 			if !b.settled[id].IsZero() {
 				delete(b.settled, id)
 				delete(b.recovered, id)
@@ -350,12 +425,14 @@ func (b *Backend) drive(ctx context.Context, id string) error {
 			if errors.Is(err, context.DeadlineExceeded) {
 				err = errors.New("the session did not join the mesh in time")
 			}
-			if stopErr := b.stopFailedLaunch(ctx, id); stopErr != nil {
+			stopErr := b.driver(a).stopFailedLaunch(ctx, id)
+			if stopErr != nil {
 				slog.Warn("failed launch was not stopped", "id", id, "error", stopErr)
 			}
 			if err = b.update(id, func(v *launch) {
 				if v.State == "launching" {
 					v.fail("launch_failed", err.Error(), []string{})
+					v.ArchivePending = v.codex() && codex.Retry(stopErr)
 				}
 			}); err != nil {
 				return err
@@ -385,13 +462,27 @@ func (b *Backend) drive(ctx context.Context, id string) error {
 		}
 	}
 	if a.active() {
-		if err := b.recoverTurn(ctx, id); err != nil {
+		err := b.driver(a).recoverTurn(ctx, id)
+		if errors.Is(err, errWaiting) {
+			return b.sendReplies(ctx, id)
+		}
+		blocked := a.codex() && err != nil && !codex.Retry(err)
+		if err != nil && !blocked {
 			return err
 		}
 		if err := b.sendReplies(ctx, id); err != nil {
 			return err
 		}
-		return b.flushAgent(ctx, id)
+		return b.flushAgent(ctx, id, blocked)
+	}
+	if a.ArchivePending {
+		err := b.driver(a).stopFailedLaunch(ctx, id)
+		if codex.Retry(err) {
+			return err
+		}
+		if saveErr := b.update(id, func(v *launch) { v.ArchivePending = false }); saveErr != nil || err != nil {
+			return errors.Join(err, saveErr)
+		}
 	}
 	return b.dropHeld(ctx, id)
 }
@@ -454,23 +545,8 @@ func (b *Backend) launchCLI(ctx context.Context, a launch) error {
 func (b *Backend) startAgent(ctx context.Context, a launch) error {
 	ctx, cancel := context.WithDeadline(ctx, a.deadline())
 	defer cancel()
-	if a.Background == "" {
-		if err := b.launchCLI(ctx, a); err != nil {
-			return err
-		}
-		a = b.record(a.ID)
-	}
-	for a.Session.LaunchSession == "" {
-		row, err := b.lookup(ctx, a)
-		if err == nil && row.SessionID != "" {
-			if err = b.update(a.ID, func(v *launch) { v.Session.SessionID = row.SessionID; v.Session.LaunchSession = row.SessionID }); err != nil {
-				return err
-			}
-			break
-		}
-		if err = pause(ctx, listPoll); err != nil {
-			return err
-		}
+	if err := b.driver(a).startAndFind(ctx, a); err != nil {
+		return err
 	}
 	for {
 		a = b.record(a.ID)
@@ -478,9 +554,12 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 			return nil
 		}
 		m, ok := b.member(a.Session.MeshKey())
-		if ok && m.pipes > 0 && m.address != "" {
+		if ok && (a.codex() || m.pipes > 0) && m.address != "" {
 			if a.Local != "" {
 				sender, live, err := b.targetSession(ctx, a.Local)
+				if err == nil && !live && a.codex() && pause(ctx, memberPoll) == nil {
+					continue // Its pipe can still be reconnecting after a restart.
+				}
 				if err != nil || !live {
 					return errors.New("launcher ended")
 				}
@@ -494,6 +573,9 @@ func (b *Backend) startAgent(ctx context.Context, a launch) error {
 					return
 				}
 				v.Brief = ""
+				if v.codex() {
+					v.Address, v.Loaded = m.address, true
+				}
 				v.State = "running"
 				v.Result = contract.AgentResult{ID: a.ID, Op: "spawn", State: "started", Address: &m.address}
 				v.Report = a.Local != ""
@@ -521,7 +603,7 @@ func (b *Backend) deliverAgent(ctx context.Context, s registry.Session, d relay.
 		d.Message.FromName = a.Launcher.Name
 	}
 	if s.SocketPath == "" || len(a.Held) > 0 {
-		if s.SocketPath == "" && a.State == "running" {
+		if !a.codex() && s.SocketPath == "" && a.State == "running" {
 			m := b.members[key]
 			if m.session.Key == s.Key {
 				m.markIdle()
@@ -620,6 +702,26 @@ func (b *Backend) dropHeld(ctx context.Context, id string) error {
 		return nil
 	}
 	for _, d := range a.Held {
+		if d.Notice {
+			continue
+		}
+		if a.codex() {
+			if d.Log != "" && b.replacedLog(d.Log) {
+				continue
+			}
+			known, err := b.store.Contains(d.Log, d.ID)
+			if err != nil {
+				return err
+			}
+			if known {
+				if d.Log != "" {
+					if err = b.report(ctx, d.Log, d.ID, d.Session, "accepted", ""); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+		}
 		if err := b.dropAgent(ctx, a, d, contract.DropReasonEnded); err != nil {
 			return err
 		}
@@ -682,8 +784,7 @@ func (b *Backend) resumeAgent(ctx context.Context, a launch, row *background) er
 	}
 }
 
-func (b *Backend) flushAgent(ctx context.Context, id string) error {
-	var unwakeable bool
+func (b *Backend) flushAgent(ctx context.Context, id string, unwakeable bool) error {
 	var retried string
 	for {
 		a := b.record(id)
@@ -707,7 +808,12 @@ func (b *Backend) flushAgent(ctx context.Context, id string) error {
 		if known, err := b.store.Contains(d.Log, d.ID); err != nil {
 			return err
 		} else if known {
-			if err = b.update(id, func(v *launch) { v.Held = v.Held[1:] }); err != nil {
+			if a.codex() && d.Log != "" && !d.Notice {
+				if err = b.report(ctx, d.Log, d.ID, d.Session, "accepted", ""); err != nil {
+					return err
+				}
+			}
+			if err = b.update(id, (*launch).popHeld); err != nil {
 				return err
 			}
 			continue
@@ -716,7 +822,16 @@ func (b *Backend) flushAgent(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		if !unwakeable && (!live || s.SocketPath == "") {
+		if a.codex() && d.Notice && a.State == "idle" {
+			if err = b.update(id, (*launch).popHeld); err != nil {
+				return err
+			}
+			continue
+		}
+		if a.codex() && !live {
+			unwakeable = true
+		}
+		if !unwakeable && !a.codex() && (!live || s.SocketPath == "") {
 			if err = b.wakeAgent(ctx, a); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -729,7 +844,10 @@ func (b *Backend) flushAgent(ctx context.Context, id string) error {
 		drop := unwakeable
 		if !drop {
 			d.Inbox = s.SocketPath
-			err = b.writeAgent(ctx, id, d)
+			err = b.driver(a).writeAgent(ctx, id, d)
+			if a.codex() && codex.Retry(err) {
+				return err
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -742,12 +860,17 @@ func (b *Backend) flushAgent(ctx context.Context, id string) error {
 			}
 			drop = err != nil
 		}
-		if drop {
+		if a.codex() && !drop && d.Log != "" && !d.Notice {
+			if err = b.report(ctx, d.Log, d.ID, d.Session, "accepted", ""); err != nil {
+				return err
+			}
+		}
+		if drop && !d.Notice {
 			if err := b.dropAgent(ctx, a, d, contract.DropReasonRouteFailed); err != nil {
 				return err
 			}
 		}
-		if err := b.update(id, func(v *launch) { v.Held = v.Held[1:] }); err != nil {
+		if err := b.update(id, (*launch).popHeld); err != nil {
 			return err
 		}
 	}
@@ -782,37 +905,27 @@ func (b *Backend) acceptStop(ctx context.Context, key, id, log string) error {
 func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 	key := a.Session.MeshKey()
 	if !a.Removed {
-		row, err := b.lookup(ctx, a)
-		if err == nil && row.ID != "" {
-			_, err = b.claude(ctx, "", "stop", a.Background)
-			if row.PID == 0 {
-				err = nil // A session without a process has nothing to stop.
-			}
-		}
+		kept, err := b.driver(a).stop(ctx, a)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
+			if a.codex() && codex.Retry(err) {
+				return err
+			}
 			result := contract.AgentResult{ID: a.CloseID, Op: "stop", State: "failed", Reason: new(contract.AgentReasonStopFailed), Message: new(err.Error())}
 			if err = b.finish(ctx, a.CloseLog, result); err != nil {
 				return err
 			}
 			return b.update(a.ID, func(v *launch) {
 				v.State = "running"
-				if v.Session.SocketPath == "" {
+				if !v.codex() && v.Session.SocketPath == "" || v.codex() && !v.Loaded {
 					v.State = "idle"
 				}
 				v.CloseID = ""
 			})
 		}
-		if row.ID != "" {
-			if _, err = b.claude(ctx, "", "rm", a.Background); err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				a.Kept = cmp.Or(row.CWD, a.Session.CWD, a.Folder)
-			}
-		}
+		a.Kept = kept
 		if err = b.update(a.ID, func(v *launch) { v.Removed = true; v.Kept = a.Kept }); err != nil {
 			return err
 		}
@@ -845,6 +958,9 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 	b.mu.Lock()
 	b.forgetMember(key, m.session)
 	b.mu.Unlock()
+	if a.codex() {
+		b.releaseNative(key)
+	}
 	if err := b.update(a.ID, func(v *launch) {
 		v.State = "closed"
 		v.Ended = time.Now()
@@ -862,4 +978,48 @@ func (b *Backend) closeAgent(ctx context.Context, a launch) error {
 		return b.update(a.ID, func(v *launch) { v.Report = false })
 	}
 	return nil
+}
+
+func (b *Backend) startAndFind(ctx context.Context, a launch) error {
+	if a.Background == "" {
+		if err := b.launchCLI(ctx, a); err != nil {
+			return err
+		}
+		a = b.record(a.ID)
+	}
+	for a.Session.LaunchSession == "" {
+		row, err := b.lookup(ctx, a)
+		if err == nil && row.SessionID != "" {
+			if err = b.update(a.ID, func(v *launch) { v.Session.SessionID = row.SessionID; v.Session.LaunchSession = row.SessionID }); err != nil {
+				return err
+			}
+			break
+		}
+		if err = pause(ctx, listPoll); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *Backend) stop(ctx context.Context, a launch) (string, error) {
+	row, err := b.lookup(ctx, a)
+	if err == nil && row.ID != "" {
+		_, err = b.claude(ctx, "", "stop", a.Background)
+		if row.PID == 0 {
+			err = nil // A session without a process has nothing to stop.
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if row.ID != "" {
+		if _, err = b.claude(ctx, "", "rm", a.Background); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			a.Kept = cmp.Or(row.CWD, a.Session.CWD, a.Folder)
+		}
+	}
+	return a.Kept, nil
 }

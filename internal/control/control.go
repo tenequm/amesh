@@ -174,7 +174,7 @@ func mode(r *http.Request) (string, bool, error) {
 		return "", false, err
 	}
 	for k := range q {
-		if k != "arg" && k != "reconnect" && k != "t3Thread" {
+		if k != "arg" && k != "reconnect" && k != "t3Thread" && k != "launch" {
 			return "", false, fmt.Errorf("unknown parameter %q", k)
 		}
 	}
@@ -183,6 +183,9 @@ func mode(r *http.Request) (string, bool, error) {
 	}
 	if ids, ok := q["t3Thread"]; ok && (len(ids) != 1 || !registry.ValidT3ThreadID(ids[0]) || q.Has("arg")) {
 		return "", false, errors.New("invalid T3 thread id")
+	}
+	if ids, ok := q["launch"]; ok && (len(ids) != 1 || ids[0] == "" || q.Has("arg") || q.Has("t3Thread")) {
+		return "", false, errors.New("invalid launch")
 	}
 	args := q["arg"]
 	if len(args) == 0 {
@@ -253,7 +256,14 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var codex *registry.CodexPipe
-	if parent == "" {
+	launch := r.URL.Query().Get("launch")
+	if launch != "" {
+		codex = d.registry.OpenCodexAgent(pid, launch)
+		if codex == nil {
+			reject(w, 403, contract.LocalErrorErrorNotInSession, "Unknown agent.")
+			return
+		}
+	} else if parent == "" {
 		codex = d.registry.OpenCodexPipe(r.Context(), pid)
 	}
 	var s registry.Session
@@ -383,11 +393,13 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			if d.meshExcluded(current) {
 				return registry.Session{}, errors.New("amesh is turned off for this directory")
 			}
-			if e = bind(ctx, current); e != nil {
-				return registry.Session{}, e
+			if current.LaunchSession == "" {
+				if e = bind(ctx, current); e != nil {
+					return registry.Session{}, e
+				}
 			}
 			d.mu.Lock()
-			reg.key = s.Key
+			reg.key = current.Key
 			d.mu.Unlock()
 			if meta.Turn != "" && meta.Trigger == "user" && meta.Message == "" {
 				current.HumanTurn = meta.Turn
