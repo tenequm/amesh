@@ -21,9 +21,21 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-type testMesh struct{ MeshBackend }
+type testMesh struct {
+	MeshBackend
+	spawn bool
+}
 
-func (testMesh) ListPeers(_ context.Context, s registry.Session, filter string) (Directory, error) {
+func (m testMesh) SpawnEnabled() bool { return m.spawn }
+func (testMesh) SpawnAgent(_ context.Context, s registry.Session, _ contract.McpSpawnAgentArguments) contract.McpSpawnAgentResult {
+	return contract.McpSpawnAgentResult{Reason: &s.Name, Known: &[]string{}}
+}
+
+func (testMesh) StopAgent(_ context.Context, s registry.Session, _ contract.McpStopAgentArguments) contract.McpStopAgentResult {
+	return contract.McpStopAgentResult{Reason: &s.Name}
+}
+
+func (testMesh) ListPeers(_ context.Context, s registry.Session, filter string, _ ...bool) (Directory, error) {
 	return Directory{You: Identity{Name: s.Name, Project: filter, Machine: "mac"}}, nil
 }
 
@@ -43,7 +55,7 @@ type rpc struct {
 	reader *bufio.Reader
 }
 
-func newRPC(t *testing.T, parent string, reconnect bool) *rpc {
+func newRPC(t *testing.T, parent string, reconnect bool, spawn ...bool) *rpc {
 	t.Helper()
 	server, client := net.Pipe()
 	done := make(chan error, 1)
@@ -51,7 +63,9 @@ func newRPC(t *testing.T, parent string, reconnect bool) *rpc {
 	caller := func(context.Context) (registry.Session, error) {
 		return registry.Session{Name: fmt.Sprintf("caller%d", calls.Add(1))}, nil
 	}
-	go func() { done <- Serve(t.Context(), server, caller, parent, reconnect, testLane{}, testMesh{}) }()
+	go func() {
+		done <- Serve(t.Context(), server, caller, parent, reconnect, testLane{}, testMesh{spawn: len(spawn) > 0 && spawn[0]})
+	}()
 	t.Cleanup(func() {
 		client.Close()
 		if e := <-done; e != nil {
@@ -197,7 +211,7 @@ func TestPublishedContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	def := spec.MCP.Servers["amesh"]
-	if len(def.Modes) != 2 {
+	if len(def.Modes) != 3 {
 		t.Fatal("missing modes")
 	}
 	for name, mode := range def.Modes {
@@ -206,7 +220,7 @@ func TestPublishedContract(t *testing.T) {
 			if name == "lane" {
 				parent = "parent"
 			}
-			client := newRPC(t, parent, false)
+			client := newRPC(t, parent, false, name == "mesh-spawn")
 			init := client.request("initialize", `{"protocolVersion":"2025-11-25","clientInfo":{"name":"proof","version":"1"},"capabilities":{}}`)
 			if !reflect.DeepEqual(init["serverInfo"], def.Info) || init["instructions"] != mode.Instructions {
 				t.Fatal(init)
@@ -249,6 +263,11 @@ func TestPublishedContract(t *testing.T) {
 				got = payload(t, client.call("send_message", string(wire)))
 				if got["reason"] != fmt.Sprintf("caller2 refused %s", args["to"]) {
 					t.Fatal(got)
+				}
+				if name == "mesh-spawn" {
+					if payload(t, client.call("spawn_agent", `{"project":"app","name":"review","brief":"check"}`))["reason"] != "caller3" || payload(t, client.call("stop_agent", `{"address":"review@app"}`))["reason"] != "caller4" {
+						t.Fatal("caller was not resolved per call")
+					}
 				}
 				removed := client.call("send_message", `{"to":"peer","message":"hi","notify_when_idle":true}`)
 				if removed["isError"] != true {

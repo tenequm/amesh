@@ -169,7 +169,7 @@ func (b *Backend) machineName(conn contract.HelloResponse) string {
 	return cmp.Or(b.cfg.MachineName, "local")
 }
 
-func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string) (mcpserver.Directory, error) {
+func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string, projects ...bool) (mcpserver.Directory, error) {
 	s = b.boundSession(s)
 	conn, halt := b.client.Connection()
 	machine := b.machineName(conn)
