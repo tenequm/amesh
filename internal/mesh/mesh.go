@@ -92,6 +92,8 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 			return ""
 		}
 		sessions.CodexComplete = b.completedThread
+		sessions.CodexManaged = b.managedThread
+		sessions.CodexLaunch = b.codexCaller
 	}
 	return b
 }
@@ -121,7 +123,7 @@ func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 		}
 	}
 	b.mu.Unlock()
-	if a, ok := b.agent(key); ok {
+	if a, ok := b.agent(key); ok && !a.codex() {
 		if err = b.update(a.ID, func(v *launch) { v.Turn = true; v.Notice = false }); err != nil {
 			return err
 		}

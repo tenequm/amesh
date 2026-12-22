@@ -50,6 +50,7 @@ var wireTypes = map[string]any{
 	"Report":                    new(Report),
 	"ReportsRequest":            new(ReportsRequest),
 	"ReportsResponse":           new(ReportsResponse),
+	"SpawnClient":               new(SpawnClient),
 	"SpawnRequest":              new(SpawnRequest),
 	"StopRequest":               new(StopRequest),
 	"AgentState":                new(AgentState),

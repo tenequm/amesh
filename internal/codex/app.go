@@ -447,9 +447,11 @@ func (a *App) Watch(ctx context.Context) {
 
 func (a *App) readLoop(ctx context.Context, r *rpc) {
 	var writers sync.WaitGroup
+	ctx, cancel := context.WithCancel(ctx)
 	defer close(r.done)
 	defer writers.Wait()
 	defer r.close()
+	defer cancel()
 	for {
 		var p packet
 		if r.read(ctx, &p) != nil {
@@ -499,7 +501,7 @@ func (a *App) readLoop(ctx context.Context, r *rpc) {
 			}
 		}
 		a.mu.Unlock()
-		if len(p.ID) > 0 {
+		if len(p.ID) > 0 && string(p.ID) != "null" {
 			writers.Go(func() {
 				sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 				defer cancel()

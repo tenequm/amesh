@@ -74,6 +74,9 @@ func (b *Backend) boundSession(s registry.Session) registry.Session {
 func (b *Backend) SessionKey(s registry.Session) string { return b.boundSession(s).MeshKey() }
 
 func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
+	if s.Codex {
+		return s
+	}
 	for _, m := range b.members {
 		if m.session.Key == s.Key && (m.session.T3ThreadID != "" || m.session.LaunchSession != "") {
 			return m.bindProcess(s)
@@ -108,6 +111,9 @@ func (b *Backend) persist(key string, m member) error {
 		}
 		a.Address = m.address
 		a.Last = m.last
+		if a.codex() {
+			return b.saveLocked(a)
+		}
 		if !m.idleSince.IsZero() && a.State == "running" {
 			a.State = "idle"
 		} else if m.idleSince.IsZero() && a.State == "idle" {
@@ -232,6 +238,9 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if s.Codex && b.managedThreadLocked(s.SessionID) {
+		return nil, errors.New("thread already hosted by launch")
+	}
 	if s.LaunchSession != "" {
 		if a, ok := b.agentLocked(s.MeshKey()); !ok || !a.open() {
 			return nil, errors.New("agent already ended")
@@ -554,6 +563,12 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	}
 	if a, ok := b.agentLocked(key); ok && !a.open() {
 		return nil, nil
+	}
+	if m.session.Codex && m.session.LaunchSession != "" {
+		changed := m.statusChanged
+		m.statusChanged = false
+		b.members[key] = m
+		return &observation{m, true, changed}, nil
 	}
 	s, found := byKey[m.session.Key]
 	s = m.bindProcess(s)

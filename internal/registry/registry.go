@@ -111,6 +111,8 @@ type Registry struct {
 	pipeOrder        uint64
 	CodexStatus      func(home, thread string) string
 	CodexComplete    func(string, [32]byte, string)
+	CodexLaunch      func(string) (Session, bool)
+	CodexManaged     func(string) bool
 	scanMu           sync.Mutex
 	reported         map[entryPath]string
 	dirs, codexHomes []string

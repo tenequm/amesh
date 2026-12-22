@@ -47,6 +47,7 @@ type threadRow struct {
 
 type CodexPipe struct {
 	registry              *Registry
+	agentOnly             bool
 	key                   Key
 	parent                int
 	order                 uint64
@@ -169,6 +170,15 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 	return files, nil
 }
 
+// An agent can initialize MCP before thread/start returns its id. Only tool calls need the binding.
+func (r *Registry) OpenCodexAgent(pid int) *CodexPipe {
+	parent, start, err := r.lookup(pid)
+	if err != nil || parent <= 1 || r.CodexLaunch == nil {
+		return nil
+	}
+	return &CodexPipe{registry: r, agentOnly: true, key: Key{pid, start}, parent: parent}
+}
+
 func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 	parent, start, err := r.lookup(pid)
 	if err != nil || parent <= 1 {
@@ -187,15 +197,23 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 		return nil
 	}
 	cwd := own.cwd
+	candidates := maps.Clone(files.locks)
+	if r.CodexManaged != nil {
+		maps.DeleteFunc(candidates, func(k threadLock, _ bool) bool { return r.CodexManaged(k.id) })
+	}
+	hasAgents := len(candidates) < len(files.locks)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pipeOrder++
 	p := &CodexPipe{registry: r, opened: time.Now(), key: Key{pid, start}, parent: parent, cwd: cwd, order: r.pipeOrder, status: "idle", locks: files.locks, checked: time.Now()}
-	candidates := maps.Clone(files.locks)
 	for _, sibling := range r.codex {
 		if sibling.parent == parent {
 			delete(candidates, sibling.thread)
 		}
+	}
+	if len(candidates) == 0 && hasAgents {
+		p.agentOnly = true
+		return p
 	}
 	p.thread = candidates.match("", "")
 	if len(candidates) == 0 {
@@ -233,6 +251,20 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	r := p.registry
 	parent, start, err := r.lookup(p.key.PID)
 	if err != nil || parent != p.parent || start != p.key.ProcStart {
+		return Session{}, os.ErrNotExist
+	}
+	if id != "" && r.CodexManaged != nil && r.CodexManaged(id) {
+		s, ok := r.CodexLaunch(id)
+		if !ok || s.SessionID != id {
+			return Session{}, os.ErrNotExist
+		}
+		files, e := processFiles(ctx, parent, r.lockDirs())
+		if e != nil || !files.locks[threadLock{s.ConfigDir, id}] {
+			return Session{}, os.ErrNotExist
+		}
+		return s, nil
+	}
+	if p.agentOnly {
 		return Session{}, os.ErrNotExist
 	}
 	p.mu.Lock()
@@ -280,7 +312,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		}
 	}
 	r.mu.Unlock()
-	if !visible {
+	if !visible || r.CodexManaged != nil && r.CodexManaged(thread) {
 		return Session{}, os.ErrNotExist
 	}
 	p.mu.Lock()

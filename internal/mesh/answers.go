@@ -40,11 +40,22 @@ func answerText(text string, tasks bool, limit int64) string {
 	return (text[:n] + suffix)[:min(limit, n+int64(len(suffix)))]
 }
 
+func (a *launch) rememberAnswer(id string) {
+	ids := maps.Clone(a.Answers)
+	if ids == nil {
+		ids = map[string]int64{}
+	}
+	now := time.Now()
+	maps.DeleteFunc(ids, func(_ string, at int64) bool { return now.Sub(time.UnixMilli(at)) > 25*time.Hour })
+	ids[id] = now.UnixMilli()
+	a.Answers = ids
+}
+
 // AgentStop takes a turn's end. A repeated call with the same id sends its answer once.
 func (b *Backend) AgentStop(ctx context.Context, id string, s registry.Session, text string, tasks, failure bool) error {
 	s = b.boundSession(s)
 	a, ok := b.agent(s.MeshKey())
-	if !ok || s.LaunchSession == "" || a.Session.Key != s.Key || !a.open() {
+	if !ok || a.codex() || s.LaunchSession == "" || a.Session.Key != s.Key || !a.open() {
 		return nil
 	}
 	if failure {
@@ -55,20 +66,13 @@ func (b *Backend) AgentStop(ctx context.Context, id string, s registry.Session, 
 	if a.Notice && !a.Turn {
 		text = ""
 	}
-	var replies []localReply
+	var replies []agentReply
 	if text != "" {
 		if a.Local != "" {
-			replies = []localReply{{ID: id, Text: text, FromMode: s.FromMode}}
+			replies = []agentReply{{ID: id, Text: text, FromMode: s.FromMode}}
 		} else {
 			if err := b.update(a.ID, func(v *launch) {
-				ids := maps.Clone(v.Answers)
-				if ids == nil {
-					ids = map[string]int64{}
-				}
-				now := time.Now()
-				maps.DeleteFunc(ids, func(_ string, at int64) bool { return now.Sub(time.UnixMilli(at)) > 25*time.Hour })
-				ids[id] = now.UnixMilli()
-				v.Answers = ids
+				v.rememberAnswer(id)
 			}); err != nil {
 				return err
 			}
@@ -87,7 +91,7 @@ func (b *Backend) AgentStop(ctx context.Context, id string, s registry.Session, 
 	}
 	a.Turn, a.Queued, a.Notice, a.Gone = a.Queued, false, false, time.Time{}
 	delete(b.settled, a.ID)
-	if !slices.ContainsFunc(a.Replies, func(r localReply) bool { return r.ID == id }) {
+	if !slices.ContainsFunc(a.Replies, func(r agentReply) bool { return r.ID == id }) {
 		a.Replies = append(slices.Clone(a.Replies), replies...)
 	}
 	if err := b.saveLocked(a); err != nil {
@@ -106,7 +110,12 @@ func (b *Backend) sendReplies(ctx context.Context, id string) error {
 			return nil
 		}
 		reply := a.Replies[0]
-		if target, live := b.member(a.Local); live {
+		if a.Local == "" {
+			req := contract.SendRequest{ID: reply.ID, From: contract.SendRequestFrom{Session: a.Session.MeshKey()}, To: contract.SendRequestTo{Endpoint: &a.Launcher.ID}, Origin: "unknown", HopChain: []string{}, Text: reply.Text, FailureNotice: reply.Failure}
+			if err := b.client.QueueAnswer(req, a.Launcher); err != nil {
+				return err
+			}
+		} else if target, live := b.member(a.Local); live {
 			s := a.Session
 			s.FromMode = reply.FromMode
 			s.SocketPath = cmp.Or(s.SocketPath, a.Socket)

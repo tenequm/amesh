@@ -120,13 +120,13 @@ func haltReason(err error) string {
 	return "amesh on this machine is not connected to the hub: " + reason
 }
 
-func (b *Backend) reachablePeers(ctx context.Context, caller registry.Key, machine string, cached []contract.Peer) []contract.Peer {
+func (b *Backend) reachablePeers(ctx context.Context, caller, machine string, cached []contract.Peer) []contract.Peer {
 	b.mu.RLock()
 	members := maps.Clone(b.members)
 	b.mu.RUnlock()
 	locals := make(map[string]contract.Peer)
 	for key, m := range members {
-		if !m.hosted || m.address == "" || m.session.Key == caller {
+		if !m.hosted || m.address == "" || key == caller {
 			continue
 		}
 		s, live, err := b.targetSession(ctx, key)
@@ -190,22 +190,31 @@ func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter stri
 	cached, machines := b.directory(ctx)
 	if b.SpawnEnabled() {
 		list := []contract.McpListPeersResultMachinesItem{}
-		add := func(name string, status contract.MachineOfferStatus, names []string) {
+		add := func(name string, status contract.MachineOfferStatus, names []string, clients *[]contract.SpawnClient) {
 			row := contract.McpListPeersResultMachinesItem{Name: name, Status: contract.McpListPeersResultMachinesItemStatus(status)}
+			row.Clients = &[]string{"claude"}
+			if clients != nil {
+				supported := make([]string, len(*clients))
+				for i, c := range *clients {
+					supported[i] = string(c)
+				}
+				row.Clients = &supported
+			}
 			if projects {
 				row.Projects = &names
 			}
 			list = append(list, row)
 		}
-		add(machine, "online", b.offer().Projects)
+		offer := b.offer()
+		add(machine, "online", offer.Projects, offer.Clients)
 		for _, other := range machines {
 			if other.Name != machine {
-				add(other.Name, other.Status, other.Projects)
+				add(other.Name, other.Status, other.Projects, other.Clients)
 			}
 		}
 		out.Machines = &list
 	}
-	for _, p := range b.reachablePeers(ctx, s.Key, machine, cached) {
+	for _, p := range b.reachablePeers(ctx, s.MeshKey(), machine, cached) {
 		if filter != "" && (value(p.Project) != project || host != "" && value(p.Machine) != host) {
 			continue
 		}
@@ -273,7 +282,7 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != ""), err
+	return s, available && !viaT3(s) && (s.LaunchSession == "" || s.SocketPath != "" || s.Codex), err
 }
 
 func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
@@ -282,6 +291,9 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 	m, ok := b.member(key)
 	if !ok {
 		return registry.Session{}, false, nil
+	}
+	if m.session.Codex && m.session.LaunchSession != "" {
+		return m.session, true, nil
 	}
 	s, err := b.sessions.Resolve(ctx, m.session.PID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -329,7 +341,9 @@ func (b *Backend) sendLocalID(ctx context.Context, s registry.Session, target me
 	d := relay.Delivery{ID: id, Inbox: receiver.SocketPath, ReplyAddress: senderAddress, Message: envelope.Message{From: from, FromName: s.Name, FromMode: s.FromMode, Body: message}}
 	if s.Threaded() || receiver.Threaded() {
 		d.ReplyTo = id
-		b.linkReply(d, receiver.MeshKey(), s.MeshKey(), receiver.Codex && ctx.Value(fallbackReply{}) == nil)
+		if !receiver.Codex || receiver.LaunchSession == "" {
+			b.linkReply(d, receiver.MeshKey(), s.MeshKey(), receiver.Codex && ctx.Value(fallbackReply{}) == nil)
+		}
 	}
 	queued := false
 	switch {
@@ -424,7 +438,7 @@ func (b *Backend) SendMessage(ctx context.Context, s registry.Session, args mcps
 	b.mu.RUnlock()
 	machine := b.machineName(conn)
 	knownPeers := func() []string {
-		peers := b.reachablePeers(ctx, s.Key, machine, cached)
+		peers := b.reachablePeers(ctx, s.MeshKey(), machine, cached)
 		known := make([]string, 0, len(peers))
 		for _, p := range peers {
 			known = append(known, p.Address)

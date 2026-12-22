@@ -97,7 +97,23 @@ func (b *Backend) offer() *contract.SpawnOffer {
 		return nil
 	}
 	_, names := b.projects()
-	return &contract.SpawnOffer{Projects: names}
+	offer := &contract.SpawnOffer{Projects: names}
+	if b.offersCodex() {
+		offer.Clients = &[]contract.SpawnClient{"claude", "codex"}
+	}
+	return offer
+}
+
+func (b *Backend) offersCodex() bool {
+	if !b.SpawnEnabled() || len(b.cfg.CodexHomes) == 0 {
+		return false
+	}
+	info, err := os.Stat(b.cfg.CodexHomes[0]) // #nosec G703 -- first home from daemon configuration.
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	_, err = exec.LookPath(b.cfg.CodexBin)
+	return err == nil
 }
 
 const (

@@ -85,6 +85,9 @@ func (b *Backend) completedThread(thread string, input [32]byte, answer string) 
 	key := (registry.Session{Codex: true, SessionID: thread}).MeshKey()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.managedThreadLocked(thread) {
+		return
+	}
 	for id, l := range b.links {
 		if l.receiver == key && l.digest == input && time.Now().Before(l.expires) {
 			l.answer = answer

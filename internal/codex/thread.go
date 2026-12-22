@@ -129,6 +129,7 @@ func (r *rpc) history(ctx context.Context, id, last string) ([]Turn, error) {
 			if turn.ID == "" {
 				return nil, errors.New("missing turn id")
 			}
+			// Codex turn IDs are UUIDv7. A revert may have removed the cursor itself.
 			if turn.ID <= last {
 				page.Next = ""
 				break
@@ -161,6 +162,8 @@ func (a *App) subscribe(ctx context.Context, r *rpc, id string, l Launch, loaded
 		return errors.New("wrong thread resumed")
 	}
 	if err = res.validate(); err != nil {
+		r.subscribed.Store(id, false)
+		_ = r.call(ctx, "thread/unsubscribe", map[string]string{"threadId": id}, nil)
 		return err
 	}
 	a.mu.Lock()
@@ -190,13 +193,19 @@ func (a *App) Inspect(ctx context.Context, id, last string, l Launch) (bool, []T
 		return false, nil, err
 	}
 	if loaded {
-		if err = a.subscribe(ctx, r, id, l, true); err != nil {
+		if err = a.subscribe(ctx, r, id, l, true); err != nil && !errors.Is(err, ErrPermissions) && !gone(err) {
 			return false, nil, err
 		}
 	} else {
 		r.subscribed.Delete(id)
 	}
-	turns, err := r.history(ctx, id, last)
+	turns, historyErr := r.history(ctx, id, last)
+	if historyErr != nil {
+		return false, nil, historyErr
+	}
+	if gone(err) {
+		return false, turns, nil
+	}
 	return loaded, turns, err
 }
 
@@ -256,12 +265,17 @@ func (a *App) Archive(ctx context.Context, id, active string) error {
 	return nil
 }
 
+func TemporarilyRefused(err error) bool {
+	e, ok := errors.AsType[*rpcError](err)
+	return ok && (e.Data.Reason == "serverShuttingDown" || rpcMessage(err, "is closing", "activeturnnotsteerable", "cannot steer"))
+}
+
 func Retry(err error) bool {
 	if err == nil {
 		return false
 	}
-	if e, ok := errors.AsType[*rpcError](err); ok {
-		return e.Data.Reason == "serverShuttingDown" || rpcMessage(err, "is closing", "activeturnnotsteerable", "cannot steer")
+	if _, ok := errors.AsType[*rpcError](err); ok {
+		return TemporarilyRefused(err)
 	}
 	return !errors.Is(err, ErrPermissions)
 }

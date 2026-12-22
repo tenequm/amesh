@@ -493,6 +493,12 @@ func (c *Client) Status(s *contract.DaemonStatus) error {
 
 func (c *Client) Spawn(ctx context.Context, req contract.SpawnRequest) (contract.AgentResponse, error) {
 	return retryWrite(ctx, c, "", false, func(epoch int64) (contract.AgentResponse, error) {
+		if req.Client != nil {
+			conn, _ := c.Connection()
+			if !slices.Contains(conn.Features, "spawn-clients") {
+				return contract.AgentResponse{}, &HTTPError{Status: http.StatusConflict, Body: contract.ErrorBody{Error: "spawn_unsupported", Message: "The hub does not support launching Codex agents."}}
+			}
+		}
 		req.Epoch = epoch
 		return rpc[contract.AgentResponse](ctx, c, http.MethodPost, "/spawns", req)
 	})

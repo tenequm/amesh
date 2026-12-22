@@ -64,7 +64,8 @@ type HelloRequest struct {
 	Spawn        *SpawnOffer            `json:"spawn,omitempty"`
 }
 type SpawnOffer struct {
-	Projects []string `json:"projects"`
+	Projects []string       `json:"projects"`
+	Clients  *[]SpawnClient `json:"clients,omitempty"`
 }
 type Settings struct {
 	HeartbeatMs         int64 `json:"heartbeatMs"`
@@ -185,6 +186,7 @@ type MachineOffer struct {
 	Name     MachineName        `json:"name"`
 	Status   MachineOfferStatus `json:"status"`
 	Projects []string           `json:"projects"`
+	Clients  *[]SpawnClient     `json:"clients,omitempty"`
 }
 type PeersResponse struct {
 	Peers      []Peer          `json:"peers"`
@@ -272,6 +274,7 @@ type ReportsResponseResultsItem struct {
 type ReportsResponse struct {
 	Results []ReportsResponseResultsItem `json:"results"`
 }
+type SpawnClient string
 type SpawnRequestFrom struct {
 	Session SessionKey `json:"session"`
 }
@@ -283,6 +286,7 @@ type SpawnRequest struct {
 	Project  string           `json:"project"`
 	Name     string           `json:"name"`
 	Model    *string          `json:"model"`
+	Client   *SpawnClient     `json:"client,omitempty"`
 	Brief    string           `json:"brief"`
 	FromMode *FromMode        `json:"fromMode"`
 }
@@ -382,15 +386,16 @@ type IdleEvent struct {
 	At      Ms         `json:"at"`
 }
 type SpawnEvent struct {
-	Kind      string      `json:"kind"`
-	Seq       int64       `json:"seq"`
-	ID        UUID        `json:"id"`
-	Launcher  EndpointRef `json:"launcher"`
-	Project   string      `json:"project"`
-	Name      string      `json:"name"`
-	Model     *string     `json:"model"`
-	CreatedAt Ms          `json:"createdAt"`
-	ExpiresAt Ms          `json:"expiresAt"`
+	Kind      string       `json:"kind"`
+	Seq       int64        `json:"seq"`
+	ID        UUID         `json:"id"`
+	Launcher  EndpointRef  `json:"launcher"`
+	Project   string       `json:"project"`
+	Name      string       `json:"name"`
+	Model     *string      `json:"model"`
+	Client    *SpawnClient `json:"client,omitempty"`
+	CreatedAt Ms           `json:"createdAt"`
+	ExpiresAt Ms           `json:"expiresAt"`
 }
 type StopEvent struct {
 	Kind      string     `json:"kind"`
@@ -619,6 +624,7 @@ type McpSpawnAgentArguments struct {
 	Name    string  `json:"name"`
 	Brief   string  `json:"brief"`
 	Machine *string `json:"machine,omitempty"`
+	Client  *string `json:"client,omitempty"`
 	Model   *string `json:"model,omitempty"`
 }
 type McpStopAgentArguments struct {
@@ -651,6 +657,7 @@ type McpListPeersResultMachinesItem struct {
 	Name     MachineName                          `json:"name"`
 	Status   McpListPeersResultMachinesItemStatus `json:"status"`
 	Projects *[]string                            `json:"projects,omitempty"`
+	Clients  *[]string                            `json:"clients,omitempty"`
 }
 type McpListPeersResult struct {
 	You      McpListPeersResultYou             `json:"you"`
@@ -842,6 +849,8 @@ const (
 	DropReasonEnded                             DropReason                           = "ended"
 	DropReasonInterrupted                       DropReason                           = "interrupted"
 	DropReasonRouteFailed                       DropReason                           = "route_failed"
+	SpawnClientClaude                           SpawnClient                          = "claude"
+	SpawnClientCodex                            SpawnClient                          = "codex"
 	AgentStatePending                           AgentState                           = "pending"
 	AgentStateStarted                           AgentState                           = "started"
 	AgentStateStopped                           AgentState                           = "stopped"

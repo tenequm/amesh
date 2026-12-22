@@ -252,6 +252,8 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	switch text := strings.TrimSpace(in.Brief); {
 	case !ok:
 		result = failed("This session cannot launch agents.")
+	case value(in.Client) == "codex" && machine != b.machineName(conn) && !slices.Contains(conn.Features, "spawn-clients"):
+		result = failed("The hub does not support launching Codex agents.")
 	case text == "":
 		result = failed("Enter a brief.")
 	case strings.HasPrefix(text, "/"):
@@ -259,14 +261,18 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	case int64(len(in.Brief)) > min(32768, conn.Limits.MaxTextBytes):
 		result = failed("The brief is too large.")
 	default:
+		var client *contract.SpawnClient
+		if c := value(in.Client); c != "" && c != "claude" {
+			client = new(contract.SpawnClient(c))
+		}
 		local := machine == b.machineName(conn)
 		result = b.ask(ctx, q, local, func(ctx context.Context) (contract.AgentResponse, error) {
 			if local {
 				launcher := contract.EndpointRef{Peer: caller.address, Name: envelope.NormalizeName(s.Name)}
-				e := contract.SpawnEvent{ID: q.ID, Launcher: launcher, Project: in.Project, Name: in.Name, Model: in.Model}
+				e := contract.SpawnEvent{ID: q.ID, Launcher: launcher, Project: in.Project, Name: in.Name, Client: client, Model: in.Model}
 				return contract.AgentResponse{}, b.acceptLaunch(e, "", q.Session, in.Brief, time.Now().UnixMilli())
 			}
-			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)})
+			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Client: client, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)})
 		})
 	}
 	if result.State == "started" {
