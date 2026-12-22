@@ -20,7 +20,8 @@ import (
 )
 
 type asking struct {
-	ID      string `json:"iD,omitzero"`
+	ID      string `json:"id"`
+	At      int64  `json:"at"`
 	Session string `json:"session,omitzero"`
 	Machine string `json:"machine,omitzero"`
 	Name    string `json:"name,omitzero"`
@@ -32,6 +33,9 @@ func (b *Backend) reportAgent(ctx context.Context, log string, result contract.A
 	if err != nil {
 		return false, err
 	}
+	if b.replacedLog(log) {
+		return false, nil
+	}
 	resp, err := b.client.Report(ctx, log, contract.ReportsRequest{Reports: []contract.Report{raw}})
 	if err != nil {
 		return false, err
@@ -40,6 +44,12 @@ func (b *Backend) reportAgent(ctx context.Context, log string, result contract.A
 		return false, errors.New("invalid agent report response")
 	}
 	return resp.Results[0].Applied, nil
+}
+
+// replacedLog reports whether the hub no longer knows what this log named, so nothing about it can be reported.
+func (b *Backend) replacedLog(log string) bool {
+	conn, _ := b.client.Connection()
+	return conn.Log != "" && conn.Log != log
 }
 
 func (b *Backend) take(ctx context.Context, log string, spawn contract.SpawnEvent, stop contract.StopEvent) error {
@@ -75,13 +85,18 @@ func (b *Backend) finish(ctx context.Context, log string, r contract.AgentResult
 	if q.ID == "" {
 		return nil
 	}
+	return b.outcome(ctx, b.localConnection(), q.Session, r, 0)
+}
+
+// localConnection names a notice's source when no hub has given this machine an id or a log.
+func (b *Backend) localConnection() contract.HelloResponse {
 	conn, _ := b.client.Connection()
 	conn.Machine.ID = cmp.Or(conn.Machine.ID, b.cfg.StateDir)
 	conn.Log = cmp.Or(conn.Log, "local")
-	return b.outcome(ctx, conn, q.Session, r, r.ID)
+	return conn
 }
 
-func (b *Backend) outcome(ctx context.Context, conn contract.HelloResponse, key string, r contract.AgentResult, source string) error {
+func (b *Backend) outcome(ctx context.Context, conn contract.HelloResponse, key string, r contract.AgentResult, seq int64) error {
 	b.mu.Lock()
 	q := b.asks[r.ID]
 	if ch := b.waiting[r.ID]; ch != nil {
@@ -93,6 +108,13 @@ func (b *Backend) outcome(ctx context.Context, conn contract.HelloResponse, key 
 		return nil
 	}
 	b.mu.Unlock()
+	if q.ID == "" {
+		return nil // The tool call already answered with this outcome.
+	}
+	source := r.ID
+	if seq != 0 {
+		source = strconv.FormatInt(seq, 10)
+	}
 	var detail string
 	switch {
 	case r.State == "started":
@@ -104,12 +126,13 @@ func (b *Backend) outcome(ctx context.Context, conn contract.HelloResponse, key 
 		}
 	case r.Op == "stop":
 		detail = "closing " + cmp.Or(q.Address, value(r.Address), "agent") + " failed: " + value(r.Message)
-	case q.Name != "":
-		detail = "launching " + q.Name + " on " + q.Machine + " failed: " + value(r.Message)
 	default:
-		detail = "launch failed: " + value(r.Message)
+		detail = "launching " + q.Name + " on " + q.Machine + " failed: " + value(r.Message)
 	}
-	if err := b.writeNotice(ctx, conn, notice{kind: "agent", cause: "agent", session: key, source: source, detail: detail}); err != nil {
+	if !strings.HasSuffix(detail, ".") {
+		detail += "."
+	}
+	if err := b.writeNotice(ctx, conn, notice{seq: seq, kind: "agent", cause: "agent", session: key, source: source, detail: detail}); err != nil {
 		return err
 	}
 	if value(r.Reason) != "timed_out" {
@@ -121,12 +144,16 @@ func (b *Backend) outcome(ctx context.Context, conn contract.HelloResponse, key 
 func (b *Backend) forgetAsk(id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.forgetAskLocked(id)
+}
+
+func (b *Backend) forgetAskLocked(id string) {
 	delete(b.asks, id)
 	_ = b.store.PutAgent("ask:"+id, nil)
 }
 
 func (b *Backend) agentEvent(ctx context.Context, conn contract.HelloResponse, e contract.AgentEvent) error {
-	return b.outcome(ctx, conn, e.Session, contract.AgentResult{ID: e.ID, Op: contract.AgentResultOp(e.Op), State: e.State, Address: e.Address, Reason: e.Reason, Message: e.Message, Known: e.Known, Kept: e.Kept}, strconv.FormatInt(e.Seq, 10))
+	return b.outcome(ctx, conn, e.Session, contract.AgentResult{ID: e.ID, Op: contract.AgentResultOp(e.Op), State: e.State, Address: e.Address, Reason: e.Reason, Message: e.Message, Known: e.Known, Kept: e.Kept}, e.Seq)
 }
 
 func failed(message string) contract.AgentResult {
@@ -137,6 +164,7 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	ch := make(chan contract.AgentResult, 1)
+	q.At = time.Now().UnixMilli()
 	b.mu.Lock()
 	if err := b.store.PutAgent("ask:"+q.ID, q); err != nil {
 		b.mu.Unlock()
@@ -166,12 +194,18 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 		} else if local {
 			result = failed(err.Error())
 			break
-		} else if h, ok := errors.AsType[*hub.HTTPError](err); ok && h.Status < 500 && h.Status != 408 && h.Status != 401 && h.Body.Error != "superseded" {
+		} else if h, ok := errors.AsType[*hub.HTTPError](err); ok && h.Body.Error != "" && h.Status < 500 && h.Status != 408 && h.Status != 401 && h.Body.Error != "superseded" {
 			if unknownSession(err) && !registered && b.reregister(ctx, q.Session) == nil {
 				registered = true
 				continue
 			}
 			result = failed(cmp.Or(h.Body.Message, h.Error()))
+			if h.Body.Error == contract.ErrorCodeMachineNotFound || h.Body.Error == contract.ErrorCodeSpawnUnsupported {
+				_, machines := b.directory(ctx)
+				for _, m := range machines {
+					result.Known = append(result.Known, m.Name)
+				}
+			}
 			break
 		} else if dial, ok := errors.AsType[*net.OpError](err); !ok || dial.Op != "dial" {
 			possible = true
@@ -216,7 +250,7 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 	q := asking{ID: uuid.NewString(), Session: s.MeshKey(), Machine: machine, Name: in.Name}
 	var result contract.AgentResult
 	switch text := strings.TrimSpace(in.Brief); {
-	case !ok || !b.SpawnEnabled():
+	case !ok:
 		result = failed("This session cannot launch agents.")
 	case text == "":
 		result = failed("Enter a brief.")
@@ -247,7 +281,7 @@ func (b *Backend) StopAgent(ctx context.Context, s registry.Session, in contract
 	conn, _ := b.client.Connection()
 	caller, ok := b.member(s.MeshKey())
 	addr := normalizeAddress(in.Address)
-	if !ok || !b.SpawnEnabled() || !address.MatchString(addr) || matches(addr, caller.address) {
+	if !ok || !address.MatchString(addr) || matches(addr, caller.address) {
 		return contract.McpStopAgentResult{Reason: new("Choose a launched agent other than this session.")}
 	}
 	_, machine, qualified := strings.Cut(addr, ":")

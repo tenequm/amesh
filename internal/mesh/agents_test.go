@@ -38,6 +38,7 @@ func fakeClaude(t *testing.T, b *Backend) string {
 	b.cfg.SpawnRoots = []string{dir + "/work"}
 	b.cfg.ClaudeConfigDirs = []string{dir}
 	b.cfg.ClaudeBin = dir + "/fake"
+	b.cfg.SpawnMax = 5
 	if err := os.MkdirAll(dir+"/work/app", 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -45,11 +46,17 @@ func fakeClaude(t *testing.T, b *Backend) string {
 	putFake(t, dir+"/fake", `#!/bin/sh
 set -eu
 cd "$CLAUDE_CONFIG_DIR"
+printed() {
+  printf 'backgrounded \302\267 %s \302\267 worker (idle)\n' "$1"
+  printf '  claude agents             list sessions\n'
+  printf '  claude attach %s    open in this terminal\n' "$1"
+  printf '  claude stop %s      stop this session\n' "$1"
+}
 printf '%s\n' "$*" >>calls
 case "$1" in
---bg) if test -f launched; then echo second; else touch launched; echo first; fi ;;
+--bg) if test -f launched; then printed second; else touch launched; printed first; fi ;;
 agents) test "$*" = "agents --json --all"; cat rows ;;
---resume) if test -f copy; then echo copy; else echo first; fi ;;
+--resume) if test -f copy; then rm copy; printed copied; else printed first; fi ;;
 stop) touch "stop-$2" ;;
 rm) test ! -f keep ;;
 *) exit 2 ;;
@@ -65,7 +72,7 @@ func waitAgent(t *testing.T, ready func() bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	for !ready() {
-		if pause(ctx) != nil {
+		if pause(ctx, 10*time.Millisecond) != nil {
 			t.Fatal("agent did not reach expected state")
 		}
 	}
@@ -157,13 +164,13 @@ func TestLocalAgentLifecycle(t *testing.T) {
 			t.Fatal("wrong launch arguments")
 		}
 	}
-	if err := b.AgentStop(t.Context(), child, "/done", true, false); err != nil {
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "/done", true, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(inboxFrame(t, replies), "> /done\n[amesh: background work is still running]") {
 		t.Fatal("wrong answer")
 	}
-	if err := b.AgentStop(t.Context(), child, "unavailable", false, true); err != nil || !strings.Contains(inboxFrame(t, replies), "worker stopped: unavailable") {
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "unavailable", false, true); err != nil || !strings.Contains(inboxFrame(t, replies), "worker stopped: unavailable") {
 		t.Fatal("failure answer", err)
 	}
 	b.cfg.SpawnMax = 1
@@ -219,10 +226,12 @@ func TestLocalAgentLifecycle(t *testing.T) {
 			t.Fatal("lost retained path", result)
 		}
 	}
+	putFake(t, dir+"/rows", fmt.Sprintf(`[{"id":"first","sessionId":"one","state":"working","status":"idle","pid":%d}]`, child.PID))
 	if _, err = b.Connect(t.Context(), child); err == nil {
 		t.Fatal("closed background rejoined")
 	}
-	putFake(t, dir+"/rows", "[]")
+	// A kept worktree keeps the row, without a process.
+	putFake(t, dir+"/rows", `[{"id":"first","sessionId":"one","state":"done"}]`)
 	child.PID++
 	connect(t, b, child)
 	if b.SessionKey(child) != child.Key.MeshKey() {
@@ -248,7 +257,13 @@ func TestAgentRecoveryAndRollback(t *testing.T) {
 	}
 	b.runAgents()
 	b.wakes.Wait()
-	if !strings.Contains(inboxFrame(t, replies), "finished a turn while amesh was down") {
+	if !b.record(a.ID).Turn || len(replies) != 0 {
+		t.Fatal("did not wait for the retrying hook")
+	}
+	b.settled[a.ID] = time.Now().Add(-36 * time.Second)
+	b.runAgents()
+	b.wakes.Wait()
+	if !strings.Contains(inboxFrame(t, replies), "finished a turn while amesh was down") || b.record(a.ID).Turn {
 		t.Fatal("lost turn")
 	}
 	*r = (*r)[:1]
@@ -306,7 +321,7 @@ func TestRemoteAgentRequests(t *testing.T) {
 			requests <- req
 			switch req.Machine {
 			case "away", "old", "busy":
-				code := map[string]int{"away": 404, "old": 409, "busy": 429}[req.Machine]
+				code := map[string]int{"away": 409, "old": 409, "busy": 429}[req.Machine]
 				w.WriteHeader(code)
 				_ = json.NewEncoder(w).Encode(contract.ErrorBody{Error: map[string]contract.ErrorCode{"away": "machine_offline", "old": "spawn_unsupported", "busy": "rate_limited"}[req.Machine], Message: req.Machine})
 			default:
@@ -315,6 +330,9 @@ func TestRemoteAgentRequests(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(contract.AgentResponse{Result: contract.AgentResult{ID: req.ID, State: "failed", Reason: new(contract.AgentReasonTimedOut)}})
 			}
+		},
+		"GET /peer/peers": func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"peers":[],"machines":[{"name":"server","status":"online","projects":["app"]}]}`)
 		},
 		"POST /peer/stops": func(w http.ResponseWriter, r *http.Request) {
 			var req contract.StopRequest
@@ -335,7 +353,8 @@ func TestRemoteAgentRequests(t *testing.T) {
 		return b.SpawnAgent(t.Context(), caller, contract.McpSpawnAgentArguments{Name: "worker", Brief: "review", Machine: &machine, Project: "app"})
 	}
 	for _, machine := range []string{"away", "old", "busy"} {
-		if result := launchOn(machine); value(result.Reason) != machine {
+		result := launchOn(machine)
+		if value(result.Reason) != machine || slices.Contains(*result.Known, "server") != (machine == "old") {
 			t.Fatal(result)
 		}
 		<-requests
@@ -356,12 +375,28 @@ func TestRemoteAgentRequests(t *testing.T) {
 	if err = b.prepareLog(t.Context(), conn); err != nil {
 		t.Fatal(err)
 	}
+	late := contract.AgentEvent{ID: one.ID, Seq: 78, Op: "spawn", State: "failed", Session: caller.MeshKey(), Reason: new(contract.AgentReasonTimedOut), Message: new("no outcome in time")}
+	if err = b.agentEvent(t.Context(), conn, late); err != nil {
+		t.Fatal(err)
+	}
+	if text := inboxFrame(t, lines); !strings.Contains(text, "launching worker on server failed: no outcome in time. No reply needed.") {
+		t.Fatal("wrong failure notice", text)
+	}
 	event := contract.AgentEvent{ID: one.ID, Seq: 79, Op: "spawn", State: "started", Session: caller.MeshKey(), Address: new("worker@app:server")}
 	if err = b.agentEvent(t.Context(), conn, event); err != nil {
 		t.Fatal(err)
 	}
 	if text := inboxFrame(t, lines); !strings.Contains(text, "worker@app:server is up.") || strings.Contains(text, ` from="`) {
 		t.Fatal("wrong outcome notice")
+	}
+	event.Seq = 80
+	if err = b.agentEvent(t.Context(), conn, event); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-lines:
+		t.Fatal("repeated outcome")
+	default:
 	}
 	if res := b.StopAgent(t.Context(), caller, contract.McpStopAgentArguments{Address: *event.Address}); !res.Stopped {
 		t.Fatal(res)
@@ -510,7 +545,7 @@ func TestAgentLaunchStreamAndReplies(t *testing.T) {
 	if !strings.Contains(text, `from-name="atlas-telegram"`) || !strings.Contains(text, "from atlas-telegram, which launched you") {
 		t.Fatal("wrong conversation")
 	}
-	if err = b.AgentStop(ctx, child, "done", false, false); err != nil {
+	if err = b.AgentStop(ctx, uuid.NewString(), child, "done", false, false); err != nil {
 		t.Fatal(err)
 	}
 	if n, pendingErr := b.client.Pending(key); pendingErr != nil || n != 1 {
@@ -602,10 +637,17 @@ func TestAgentWakeCopyAndClose(t *testing.T) {
 			}
 			waitAgent(t, func() bool { raw, _ := os.ReadFile(dir + "/calls"); return strings.Contains(string(raw), "--resume") })
 			if copyWake {
-				b.wakes.Wait()
-				if _, err = os.Stat(dir + "/stop-copy"); err != nil || len(b.record(a.ID).Held) != 0 {
-					t.Fatal("copy was not stopped")
+				waitAgent(t, func() bool {
+					raw, _ := os.ReadFile(dir + "/calls")
+					return strings.Contains(string(raw), "stop copied\nrm copied\n--resume one --bg")
+				})
+				child.PID++
+				*r = append(*r, child)
+				connect(t, b, child)
+				if !strings.Contains(inboxFrame(t, lines), "wake") {
+					t.Fatal("message lost to a copy")
 				}
+				b.wakes.Wait()
 			} else {
 				if !b.StopAgent(t.Context(), caller, contract.McpStopAgentArguments{Address: a.Address}).Stopped {
 					t.Fatal("close during wake failed")
@@ -668,19 +710,18 @@ func TestAgentMidTurnDeath(t *testing.T) {
 	if err := b.reconcile(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	synctest.Test(t, func(t *testing.T) {
-		if err := b.recoverTurn(t.Context(), a.ID); err != nil {
-			t.Fatal(err)
+	for _, gone := range []time.Duration{0, 58 * time.Second, time.Minute} {
+		if gone > 0 {
+			if err := b.update(a.ID, func(v *launch) { v.Gone = time.Now().Add(-gone) }); err != nil {
+				t.Fatal(err)
+			}
 		}
-		time.Sleep(59 * time.Second)
-		if err := b.recoverTurn(t.Context(), a.ID); err != nil || !b.record(a.ID).Turn {
-			t.Fatal("reported early")
+		b.runAgents()
+		b.wakes.Wait()
+		if b.record(a.ID).Turn != (gone < time.Minute) {
+			t.Fatal("wrong time of report")
 		}
-		time.Sleep(time.Second)
-		if err := b.recoverTurn(t.Context(), a.ID); err != nil {
-			t.Fatal(err)
-		}
-	})
+	}
 	if !strings.Contains(inboxFrame(t, replies), "worker stopped: process exited mid-turn") {
 		t.Fatal("missing failure")
 	}
@@ -798,7 +839,7 @@ func TestAgentNoticeOnlyAndOtherSender(t *testing.T) {
 	b, _, caller, child, lines, replies := localAgent(t)
 	a := launchLocal(t, b, caller, child)
 	inboxFrame(t, lines)
-	if err := b.AgentStop(t.Context(), child, "", false, false); err != nil {
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "", false, false); err != nil {
 		t.Fatal(err)
 	}
 	conn, _ := b.client.Connection()
@@ -808,7 +849,7 @@ func TestAgentNoticeOnlyAndOtherSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	inboxFrame(t, lines)
-	if err := b.AgentStop(t.Context(), child, "notice only", false, false); err != nil {
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "notice only", false, false); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -822,5 +863,303 @@ func TestAgentNoticeOnlyAndOtherSender(t *testing.T) {
 	}
 	if !strings.Contains(inboxFrame(t, lines), "call send_message") {
 		t.Fatal("other sender lost reply line")
+	}
+}
+
+func agentUp(t *testing.T) (*Backend, *testRegistry, registry.Session, registry.Session, launch, <-chan []byte, <-chan []byte) {
+	t.Helper()
+	b, r, caller, child, lines, replies := localAgent(t)
+	a := launchLocal(t, b, caller, child)
+	inboxFrame(t, lines)
+	return b, r, caller, child, a, lines, replies
+}
+
+func noFrame(t *testing.T, lines <-chan []byte, reason string) {
+	t.Helper()
+	select {
+	case line := <-lines:
+		t.Fatal(reason, string(line))
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func TestAgentAnswerOncePerTurnEnd(t *testing.T) {
+	b, _, _, child, a, _, replies := agentUp(t)
+	id := uuid.NewString()
+	for range 2 {
+		if err := b.AgentStop(t.Context(), id, child, "done", false, false); err != nil {
+			t.Fatal(err)
+		}
+		b.wakes.Wait()
+	}
+	if !strings.Contains(inboxFrame(t, replies), "done") {
+		t.Fatal("missing answer")
+	}
+	noFrame(t, replies, "repeated hook doubled the answer")
+	if len(b.record(a.ID).Replies) != 0 {
+		t.Fatal("answer still waits")
+	}
+}
+
+func TestAgentAnswerSurvivesRestart(t *testing.T) {
+	b, _, _, child, a, _, replies := agentUp(t)
+	b.jobs[a.ID] = true
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "kept answer", false, false); err != nil {
+		t.Fatal(err)
+	}
+	b.agents, b.members, b.jobs = map[string]launch{}, map[string]member{}, map[string]bool{}
+	if err := b.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	if !strings.Contains(inboxFrame(t, replies), "kept answer") || len(b.record(a.ID).Replies) != 0 {
+		t.Fatal("stored answer was not delivered")
+	}
+}
+
+func TestAgentNoticeDuringTurnKeepsAnswer(t *testing.T) {
+	b, r, _, child, a, lines, replies := agentUp(t)
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "started a build", true, false); err != nil {
+		t.Fatal(err)
+	}
+	inboxFrame(t, replies)
+	// Finished background work starts a turn that amesh did not open.
+	(*r)[1].Status = "busy"
+	if err := b.writeNotice(t.Context(), b.localConnection(), notice{kind: "agent", cause: "agent", source: "9", session: a.Session.MeshKey(), detail: "closed"}); err != nil {
+		t.Fatal(err)
+	}
+	inboxFrame(t, lines)
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "build passed", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(inboxFrame(t, replies), "build passed") {
+		t.Fatal("notice swallowed the answer")
+	}
+}
+
+func TestAgentQueuedMessageKeepsTurnOpen(t *testing.T) {
+	b, r, caller, child, a, lines, replies := agentUp(t)
+	(*r)[1].Status = "busy"
+	if res, err := b.SendMessage(t.Context(), caller, contract.McpSendMessageArguments{To: a.Address, Message: "next"}); err != nil || !res.Accepted {
+		t.Fatal("not sent", err)
+	}
+	inboxFrame(t, lines)
+	if err := b.AgentStop(t.Context(), uuid.NewString(), child, "first", false, false); err != nil {
+		t.Fatal(err)
+	}
+	inboxFrame(t, replies)
+	if !b.record(a.ID).Turn {
+		t.Fatal("second turn is not open")
+	}
+	// Claude Code can answer both messages in one turn. No hook follows then.
+	(*r)[1].Status = "idle"
+	if err := b.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	b.settled[a.ID] = b.settled[a.ID].Add(-36 * time.Second)
+	b.runAgents()
+	b.wakes.Wait()
+	if b.record(a.ID).Turn {
+		t.Fatal("merged turn stayed open")
+	}
+	noFrame(t, replies, "false report for a merged turn")
+}
+
+func TestAgentMessageAtProcessExitWakes(t *testing.T) {
+	b, r, caller, child, a, lines, _ := agentUp(t)
+	live := child.SocketPath
+	(*r)[1].SocketPath = b.cfg.StateDir + "/gone.sock"
+	b.mu.Lock()
+	b.jobs[a.ID] = true
+	b.mu.Unlock()
+	if res, err := b.SendMessage(t.Context(), caller, contract.McpSendMessageArguments{To: a.Address, Message: "last moment"}); err != nil || !res.Accepted {
+		t.Fatal("message to an exiting process refused", err)
+	}
+	*r = (*r)[:1]
+	b.mu.Lock()
+	delete(b.jobs, a.ID)
+	b.mu.Unlock()
+	b.runAgents()
+	waitAgent(t, func() bool {
+		raw, _ := os.ReadFile(b.cfg.StateDir + "/calls")
+		return strings.Contains(string(raw), "--resume one --bg")
+	})
+	child.PID++
+	child.SocketPath = live
+	*r = append(*r, child)
+	connect(t, b, child)
+	if !strings.Contains(inboxFrame(t, lines), "last moment") {
+		t.Fatal("message lost")
+	}
+	b.wakes.Wait()
+}
+
+func TestAgentWakeFailureTellsLocalSender(t *testing.T) {
+	b, r, caller, _, a, _, replies := agentUp(t)
+	*r = (*r)[:1]
+	if err := b.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	putFake(t, b.cfg.StateDir+"/rows", "[]")
+	if res, err := b.SendMessage(t.Context(), caller, contract.McpSendMessageArguments{To: a.Address, Message: "wake"}); err != nil || !res.Accepted {
+		t.Fatal("not held", err)
+	}
+	if text := inboxFrame(t, replies); !strings.Contains(text, "your message to worker@app:mac did not arrive: The agent could not be started again. No reply needed.") {
+		t.Fatal("wrong notice", text)
+	}
+	b.wakes.Wait()
+}
+
+func TestAgentLaunchWithoutIDIsStopped(t *testing.T) {
+	b, _, caller, child, _, _ := localAgent(t)
+	dir := b.cfg.StateDir
+	script, err := os.ReadFile(dir + "/fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	putFake(t, dir+"/fake", strings.ReplaceAll(string(script), "touch launched; printed first", "touch launched; exit 1"))
+	putFake(t, dir+"/rows", fmt.Sprintf(`[{"id":"first","sessionId":"one","name":"worker","cwd":%q,"startedAt":%d,"pid":%d}]`, child.CWD, time.Now().Add(time.Minute).UnixMilli(), child.PID))
+	res := b.SpawnAgent(t.Context(), caller, contract.McpSpawnAgentArguments{Name: "worker", Project: "app", Brief: "review"})
+	b.wakes.Wait()
+	if _, err = os.Stat(dir + "/stop-first"); res.Started || err != nil {
+		t.Fatal("failed launch left its session running", err)
+	}
+	if _, err = b.Connect(t.Context(), child); err == nil {
+		t.Fatal("session of a failed launch joined the mesh")
+	}
+}
+
+func TestAgentCloseFailureKeepsIdle(t *testing.T) {
+	b, r, caller, _, a, _, _ := agentUp(t)
+	*r = (*r)[:1]
+	if err := b.reconcile(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	putFake(t, b.cfg.StateDir+"/rows", "broken")
+	if res := b.StopAgent(t.Context(), caller, contract.McpStopAgentArguments{Address: a.Address}); res.Stopped || res.Reason == nil {
+		t.Fatal("close did not fail")
+	}
+	b.wakes.Wait()
+	if b.record(a.ID).State != "idle" {
+		t.Fatal("agent without a process counts as running")
+	}
+}
+
+func TestAgentAfterHubLogChange(t *testing.T) {
+	reports := make(chan contract.StateReport, 4)
+	b, r := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/reports": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.ReportsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var report contract.StateReport
+			_ = json.Unmarshal(req.Reports[0], &report)
+			reports <- report
+			_ = json.NewEncoder(w).Encode(contract.ReportsResponse{Results: []contract.ReportsResponseResultsItem{{ID: report.ID, Applied: true, State: new(contract.DeliveryState(report.State))}}})
+		},
+		"POST /peer/sessions/{key}/end": func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "{}") },
+	})
+	dir := fakeClaude(t, b)
+	conn, _ := b.client.Connection()
+	if err := b.prepareLog(t.Context(), conn); err != nil {
+		t.Fatal(err)
+	}
+	child := testSession()
+	child.ConfigDir = dir
+	child.LaunchSession = "one"
+	inbox, lines, err := relaytest.Inbox(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.SocketPath = inbox
+	*r = testRegistry{child}
+	a := launch{ID: uuid.NewString(), Name: "worker", State: "running", Background: "first", Log: "lg_replaced", Session: child, Address: "worker@app:mac", Launcher: contract.EndpointRef{ID: "pe_abcdefghijk", Name: "atlas", Peer: "atlas"}}
+	a.Held = []relay.Delivery{{ID: uuid.NewString(), Log: "lg_replaced", Session: child.MeshKey(), ReplyAddress: "atlas", ReplyTo: a.Launcher.ID, Message: envelope.Message{From: "uds:/tmp/relay.sock", FromName: "atlas", Body: "held before the change"}}}
+	if err = b.store.PutAgent(a.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	noFrame(t, lines, "wrote before the relays were bound")
+	b.synchronized = true
+	b.runAgents()
+	if !strings.Contains(inboxFrame(t, lines), "held before the change") {
+		t.Fatal("held message lost")
+	}
+	b.wakes.Wait()
+	if err = b.update(a.ID, func(v *launch) { v.State = "closing"; v.CloseID = uuid.NewString(); v.CloseLog = "lg_replaced" }); err != nil {
+		t.Fatal(err)
+	}
+	b.runAgents()
+	b.wakes.Wait()
+	if b.record(a.ID).State != "closed" {
+		t.Fatal("close of a replaced log never finished")
+	}
+}
+
+func TestHubMessageToIdleAgentIsHeld(t *testing.T) {
+	reports := make(chan contract.StateReport, 4)
+	b, _ := fixture(t, map[string]http.HandlerFunc{
+		"POST /peer/reports": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.ReportsRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var report contract.StateReport
+			_ = json.Unmarshal(req.Reports[0], &report)
+			reports <- report
+			_ = json.NewEncoder(w).Encode(contract.ReportsResponse{Results: []contract.ReportsResponseResultsItem{{ID: report.ID, Applied: true, State: new(contract.DeliveryState(report.State))}}})
+		},
+	})
+	dir := fakeClaude(t, b)
+	putFake(t, dir+"/rows", "[]")
+	conn, _ := b.client.Connection()
+	if err := b.prepareLog(t.Context(), conn); err != nil {
+		t.Fatal(err)
+	}
+	b.synchronized = true
+	child := testSession()
+	child.ConfigDir = dir
+	child.LaunchSession = "one"
+	a := launch{ID: uuid.NewString(), Name: "worker", State: "idle", Background: "first", Session: child, Launcher: contract.EndpointRef{ID: "pe_abcdefghijk", Name: "atlas", Peer: "atlas"}}
+	if err := b.store.PutAgent(a.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.bind(conn, a.Launcher, []string{child.MeshKey()}, true); err != nil {
+		t.Fatal(err)
+	}
+	msg := contract.MessageEvent{ID: uuid.NewString(), Session: child.MeshKey(), Text: "work", Endpoint: a.Launcher, ExpiresAt: time.Now().Add(time.Hour).UnixMilli()}
+	b.jobs[a.ID] = true
+	for range 2 {
+		if err := b.receive(t.Context(), conn, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(b.record(a.ID).Held) != 1 || len(reports) != 0 {
+		t.Fatal("message was not held once")
+	}
+	delete(b.jobs, a.ID)
+	b.runAgents()
+	b.wakes.Wait()
+	if report := <-reports; report.ID != msg.ID || report.State != "dropped" || value(report.Reason) != "route_failed" {
+		t.Fatal("wrong report", report)
+	}
+}
+
+func TestAgentTextsMatchContract(t *testing.T) {
+	var frame contract.NativeUserFrame
+	if err := json.Unmarshal(hubtest.Example(t, "nativeBriefFrame"), &frame); err != nil {
+		t.Fatal(err)
+	}
+	const body = "Find out why the nightly index build got slower this week and tell me the cause. Do not change anything yet."
+	d := relay.Delivery{FromLauncher: true, ID: frame.MsgID, Message: envelope.Message{From: "uds:/tmp/cc-socks/a2d2eceb4c54a110.sock", FromSession: "pe_H6c0Zr8fYt2u", FromName: "review@webapp:mac", FromMode: "prompting", Body: body}}
+	if text, err := d.NativeText(); err != nil || text != frame.Message.Content {
+		t.Fatal("brief differs from the contract", err, text)
 	}
 }

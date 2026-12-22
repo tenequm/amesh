@@ -176,7 +176,7 @@ func (b *Backend) machineName(conn contract.HelloResponse) string {
 	return cmp.Or(b.cfg.MachineName, "local")
 }
 
-func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string, projects ...bool) (mcpserver.Directory, error) {
+func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter string, projects bool) (mcpserver.Directory, error) {
 	s = b.boundSession(s)
 	conn, halt := b.client.Connection()
 	machine := b.machineName(conn)
@@ -192,7 +192,7 @@ func (b *Backend) ListPeers(ctx context.Context, s registry.Session, filter stri
 		list := []contract.McpListPeersResultMachinesItem{}
 		add := func(name string, status contract.MachineOfferStatus, names []string) {
 			row := contract.McpListPeersResultMachinesItem{Name: name, Status: contract.McpListPeersResultMachinesItemStatus(status)}
-			if len(projects) > 0 && projects[0] {
+			if projects {
 				row.Projects = &names
 			}
 			list = append(list, row)

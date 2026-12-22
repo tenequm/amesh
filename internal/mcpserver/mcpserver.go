@@ -54,7 +54,7 @@ type MeshBackend interface {
 	HumanTurn(ctx context.Context, session registry.Session) error
 	// DeliverHeld passes the messages that wait for an agy session's hook to write, and keeps them when it fails.
 	DeliverHeld(session registry.Session, write func([]string) error) error
-	ListPeers(ctx context.Context, session registry.Session, filter string, projects ...bool) (Directory, error)
+	ListPeers(ctx context.Context, session registry.Session, filter string, projects bool) (Directory, error)
 	SendMessage(ctx context.Context, session registry.Session, args SendArgs) (SendResult, error)
 }
 

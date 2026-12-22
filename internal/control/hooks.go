@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tenequm/amesh/internal/contract"
-
 	"github.com/tenequm/amesh/internal/registry"
 )
 
@@ -171,16 +171,15 @@ func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Se
 	switch {
 	case h.Event == "Stop" || h.Event == "StopFailure" && h.Failure != "":
 		if h.Agent == nil && !d.meshExcluded(s) {
-			d.registry.RecordPermissionMode(s.Key, h.Mode)
-			if h.Mode == "bypassPermissions" {
-				s.FromMode = "bypass"
-			} else {
-				s.FromMode = "prompting"
-			}
+			s.FromMode = d.registry.RecordPermissionMode(s.Key, h.Mode)
 			if h.Event == "StopFailure" {
-				h.Answer = cmp.Or(h.Details, h.Failure, "turn failed")
+				h.Answer = cmp.Or(h.Details, h.Failure)
 			}
-			if err = d.mesh.AgentStop(r.Context(), s, h.Answer, len(h.Tasks) > 0, h.Event == "StopFailure"); err != nil {
+			id := r.URL.Query().Get("id")
+			if uuid.Validate(id) != nil {
+				id = uuid.NewString()
+			}
+			if err = d.mesh.AgentStop(r.Context(), id, s, h.Answer, len(h.Tasks) > 0, h.Event == "StopFailure"); err != nil {
 				http.Error(w, "cannot queue answer", http.StatusServiceUnavailable)
 				return
 			}

@@ -62,7 +62,7 @@ func (b *Backend) projects() (map[string]string, []string) {
 		entries, _ := os.ReadDir(root)
 		for _, entry := range entries {
 			name := entry.Name()
-			if _, ok := all[name]; ok || name == ".git" {
+			if _, ok := all[name]; ok || strings.HasPrefix(name, ".") {
 				continue
 			}
 			given := filepath.Join(root, name)
@@ -122,37 +122,31 @@ func (b *Backend) claude(ctx context.Context, dir string, args ...string) ([]byt
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		line, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n")
-		return nil, fmt.Errorf("claude %s: %w: %s", args[0], err, line)
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, errors.New("claude CLI not found. Set AMESH_CLAUDE_BIN or -claude-bin")
+		}
+		if line, _, _ := strings.Cut(strings.TrimSpace(stderr.String()), "\n"); line != "" {
+			return nil, fmt.Errorf("claude %s: %w: %s", args[0], err, line)
+		}
+		return nil, fmt.Errorf("claude %s: %w", args[0], err)
 	}
 	return out, nil
 }
 
+// A row of claude agents. PID is absent while the session has no process, and only background sessions have an ID.
 type background struct {
-	ID        string          `json:"id"`
-	SessionID string          `json:"sessionId"`
-	Name      string          `json:"name"`
-	CWD       string          `json:"cwd"`
-	Status    string          `json:"status"`
-	PID       int             `json:"pid"`
-	Started   json.RawMessage `json:"startedAt"`
-}
-
-func (a background) startedAt() int64 {
-	var ms int64
-	if json.Unmarshal(a.Started, &ms) == nil {
-		return ms
-	}
-	var stamp time.Time
-	if json.Unmarshal(a.Started, &stamp) == nil {
-		return stamp.UnixMilli()
-	}
-	return 0
+	ID        string `json:"id"`
+	SessionID string `json:"sessionId"`
+	Name      string `json:"name"`
+	CWD       string `json:"cwd"`
+	PID       int    `json:"pid"`
+	Started   int64  `json:"startedAt"`
 }
 
 var (
-	cliID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
-	printedID = regexp.MustCompile(`(?im)(?:\b(?:agent|background|session)(?: id)?[ :]+|claude (?:attach|logs|stop) +)([a-z0-9_-]+)[ \t]*$`)
+	cliID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	// claude --bg prints "backgrounded · <id> · <name>" and then its commands, one per line with a description.
+	printedID = regexp.MustCompile(`(?m)^\s*claude stop ([A-Za-z0-9][A-Za-z0-9_-]{0,127})(?:\s|$)`)
 )
 
 func (b *Backend) background(ctx context.Context, a launch, resume *background) (string, error) {
@@ -172,14 +166,11 @@ func (b *Backend) background(ctx context.Context, a launch, resume *background) 
 	if err != nil {
 		return "", err
 	}
-	id := strings.TrimSpace(string(raw))
-	if !cliID.MatchString(id) {
-		if match := printedID.FindStringSubmatch(id); match != nil && cliID.MatchString(match[1]) {
-			return match[1], nil
-		}
-		return "", errors.New("missing background id")
+	match := printedID.FindSubmatch(raw)
+	if match == nil {
+		return "", errors.New("claude --bg printed no background id")
 	}
-	return id, nil
+	return string(match[1]), nil
 }
 
 func (b *Backend) backgrounds(ctx context.Context) ([]background, error) {
@@ -188,16 +179,7 @@ func (b *Backend) backgrounds(ctx context.Context) ([]background, error) {
 		return nil, err
 	}
 	var rows []background
-	if err = json.Unmarshal(raw, &rows); err != nil {
-		var result struct {
-			Agents []background `json:"agents"`
-		}
-		if json.Unmarshal(raw, &result) != nil || result.Agents == nil {
-			return nil, err
-		}
-		rows = result.Agents
-	}
-	return rows, nil
+	return rows, json.Unmarshal(raw, &rows)
 }
 
 func sameFolder(left, right string) bool {
@@ -223,7 +205,7 @@ func (b *Backend) lookup(ctx context.Context, a launch) (background, error) {
 			if row.ID == a.Background {
 				return row, nil
 			}
-		} else if row.Name == a.Name && sameFolder(row.CWD, a.Folder) && row.startedAt() >= a.Started {
+		} else if row.Name == a.Name && sameFolder(row.CWD, a.Folder) && row.Started >= a.Started {
 			if found.ID != "" {
 				return background{}, errors.New("ambiguous background sessions")
 			}

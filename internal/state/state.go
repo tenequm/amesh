@@ -1,6 +1,7 @@
 package state
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -424,6 +425,17 @@ func (s *Store) PutAgent(id string, record any) error {
 	if err := s.check(""); err != nil {
 		return err
 	}
+	prior, exists := s.data.Agents[id]
+	var raw json.RawMessage
+	if record != nil {
+		var err error
+		if raw, err = json.Marshal(record); err != nil {
+			return err
+		}
+	}
+	if bytes.Equal(prior, raw) && exists == (record != nil) {
+		return nil
+	}
 	next := s.data
 	next.Agents = maps.Clone(next.Agents)
 	if next.Agents == nil {
@@ -432,10 +444,6 @@ func (s *Store) PutAgent(id string, record any) error {
 	if record == nil {
 		delete(next.Agents, id)
 	} else {
-		raw, err := json.Marshal(record)
-		if err != nil {
-			return err
-		}
 		next.Agents[id] = raw
 	}
 	return s.persist(next)

@@ -27,7 +27,7 @@ import (
 )
 
 type meshService interface {
-	AgentStop(context.Context, registry.Session, string, bool, bool) error
+	AgentStop(ctx context.Context, id string, session registry.Session, text string, tasks, failure bool) error
 	mcpserver.MeshBackend
 	Status(*contract.DaemonStatus) error
 	SessionKey(registry.Session) string

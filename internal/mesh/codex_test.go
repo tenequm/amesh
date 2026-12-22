@@ -62,7 +62,7 @@ func TestCodexLocalHopsAndReplyAttribution(t *testing.T) {
 		}
 		t.Cleanup(func() { handle.Close() })
 	}
-	dir, e := b.ListPeers(t.Context(), native, "")
+	dir, e := b.ListPeers(t.Context(), native, "", false)
 	if e != nil || len(dir.Peers) != 1 || dir.Peers[0].Name != "worker@demo:mac" || dir.Peers[0].Kind != contract.KindCodex || dir.Stale != nil {
 		t.Fatal(dir, e)
 	}
@@ -218,7 +218,7 @@ func TestCodexFallbackAnswerIsNotAnsweredAgain(t *testing.T) {
 		}
 		t.Cleanup(func() { handle.Close() })
 	}
-	dir, err := b.ListPeers(t.Context(), first, "")
+	dir, err := b.ListPeers(t.Context(), first, "", false)
 	if err != nil || len(dir.Peers) != 1 {
 		t.Fatal(dir, err)
 	}

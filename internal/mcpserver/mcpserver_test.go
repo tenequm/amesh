@@ -35,7 +35,7 @@ func (testMesh) StopAgent(_ context.Context, s registry.Session, _ contract.McpS
 	return contract.McpStopAgentResult{Reason: &s.Name}
 }
 
-func (testMesh) ListPeers(_ context.Context, s registry.Session, filter string, _ ...bool) (Directory, error) {
+func (testMesh) ListPeers(_ context.Context, s registry.Session, filter string, _ bool) (Directory, error) {
 	return Directory{You: Identity{Name: s.Name, Project: filter, Machine: "mac"}}, nil
 }
 

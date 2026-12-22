@@ -101,6 +101,7 @@ func (b *Backend) persist(key string, m member) error {
 			return errors.New("unknown background member")
 		}
 		a.Session = m.session
+		a.Session.Status = "" // Only the live registry holds it, and storing it would rewrite the file on every busy and idle flip.
 		if m.session.SocketPath != "" {
 			a.Socket = m.session.SocketPath
 			a.Gone = time.Time{}
@@ -232,7 +233,7 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if s.LaunchSession != "" {
-		if a, ok := b.agentLocked(s.MeshKey()); !ok || !a.active() || a.State == "closing" {
+		if a, ok := b.agentLocked(s.MeshKey()); !ok || !a.open() {
 			return nil, errors.New("agent already ended")
 		}
 	}
@@ -355,7 +356,7 @@ func registeredFields(log string, req contract.SessionRegisterRequest) state.Reg
 func (b *Backend) register(ctx context.Context, key string, req contract.SessionRegisterRequest) error {
 	conn, _ := b.client.Connection()
 	if a, ok := b.agent(key); ok {
-		if !a.active() || a.State == "closing" {
+		if !a.open() {
 			return nil
 		}
 		req.Spawn = &contract.SessionRegisterRequestSpawn{ID: a.ID, By: a.Launcher.Peer}
@@ -551,7 +552,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	if !exists {
 		return nil, nil
 	}
-	if a, ok := b.agentLocked(key); ok && (a.State == "closing" || !a.active()) {
+	if a, ok := b.agentLocked(key); ok && !a.open() {
 		return nil, nil
 	}
 	s, found := byKey[m.session.Key]
@@ -607,7 +608,6 @@ func (b *Backend) runPresence(ctx context.Context) {
 		}
 		b.flushThreadReplies(ctx)
 		b.wakeHeldAgy(ctx)
-		b.runAgents()
 		select {
 		case <-ctx.Done():
 			return

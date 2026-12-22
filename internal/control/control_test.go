@@ -508,7 +508,7 @@ func (b humanBackend) IsMember(key registry.Key) bool {
 	return b.member == key && !time.Now().Before(b.memberSince)
 }
 
-func (humanBackend) AgentStop(context.Context, registry.Session, string, bool, bool) error {
+func (humanBackend) AgentStop(context.Context, string, registry.Session, string, bool, bool) error {
 	return nil
 }
 func (humanBackend) SessionKey(s registry.Session) string { return s.MeshKey() }
@@ -1026,14 +1026,51 @@ func TestTurnEndHookRetriesOnlyClaude(t *testing.T) {
 	}
 }
 
+func TestTurnEndHookRepeatsOneID(t *testing.T) {
+	rec := new(turnRecorder)
+	d := daemon{registry: registry.New([]string{t.TempDir()}), mesh: rec}
+	calls := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /amesh/hooks", func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		d.applyHook(httptest.NewRecorder(), r, registry.Session{PID: 123, ProcStart: "start"})
+		if calls == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	dir, err := os.MkdirTemp("/tmp", "amesh-hook-") //nolint:usetesting // Unix socket paths must stay short.
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "s")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Listener.Close()
+	srv.Listener = listener
+	srv.Start()
+	defer srv.Close()
+	Hook(t.Context(), socket, bytes.NewReader(hubtest.Example(t, "hookStop")), io.Discard)
+	if len(rec.ids) != 2 || rec.ids[0] != rec.ids[1] {
+		t.Fatal("retry changed the answer id", rec.ids)
+	}
+}
+
 type turnRecorder struct {
 	humanBackend
 	session        registry.Session
+	ids            []string
 	answer         string
 	tasks, failure bool
 }
 
-func (m *turnRecorder) AgentStop(_ context.Context, s registry.Session, text string, tasks, failure bool) error {
+func (m *turnRecorder) AgentStop(_ context.Context, id string, s registry.Session, text string, tasks, failure bool) error {
+	m.ids = append(m.ids, id)
 	m.session, m.answer, m.tasks, m.failure = s, text, tasks, failure
 	return nil
 }

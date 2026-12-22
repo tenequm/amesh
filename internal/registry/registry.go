@@ -398,7 +398,7 @@ func checkInbox(s Session) error {
 
 type permissionClass struct{ start, mode string }
 
-func (r *Registry) RecordPermissionMode(key Key, permission string) {
+func (r *Registry) RecordPermissionMode(key Key, permission string) string {
 	mode := "prompting"
 	if permission == "bypassPermissions" {
 		mode = "bypass"
@@ -406,6 +406,7 @@ func (r *Registry) RecordPermissionMode(key Key, permission string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.modes[key.PID] = permissionClass{key.ProcStart, mode}
+	return mode
 }
 
 func (r *Registry) withMode(s Session) Session {

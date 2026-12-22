@@ -130,7 +130,7 @@ Keep the hub on a private network. Every request is signed with the machine key 
 
 ## Launching Claude Code agents
 
-Launching is off by default. Set `AMESH_SPAWN_ROOTS=~/work` on the daemon to offer trusted project folders directly under `~/work`. Only enable this for a mesh whose members you trust. Any member can start work with the tools available to your first Claude Code seat. That seat needs the amesh MCP server and `amesh` on its `PATH`. Allow individual messaging tools instead of auto-approving every `mcp__amesh__*` call if you want to review launches.
+Launching is off by default. Set `AMESH_SPAWN_ROOTS=~/work` on the daemon to offer trusted project folders directly under `~/work`. Only enable this for a mesh whose members you trust. Any member can start work with the tools available to your first Claude Code seat. That seat needs the amesh MCP server and `amesh` on its `PATH`. Set `AMESH_CLAUDE_BIN` if the daemon's service cannot find `claude` on its own `PATH`. Allow individual messaging tools instead of auto-approving every `mcp__amesh__*` call if you want to review launches.
 
 Use `list_peers(projects=true)` to see machines and projects, then `spawn_agent(project="webapp", name="review", brief="Review the tests")`. The optional `machine` defaults to this machine, which works without a hub. The optional `model` overrides the seat default. The agent runs in auto mode and denies requests that need a prompt. Your brief arrives as a peer message. Each turn's final answer goes to the launcher, even when someone else sent the message.
 

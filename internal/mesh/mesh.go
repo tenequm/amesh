@@ -18,9 +18,12 @@ import (
 	"github.com/tenequm/amesh/internal/state"
 )
 
+var _ mcpserver.SpawnBackend = (*Backend)(nil)
+
 type Backend struct {
 	agents    map[string]launch
 	recovered map[string]bool
+	settled   map[string]time.Time
 	jobs      map[string]bool
 	launching sync.Mutex
 	asks      map[string]asking
@@ -76,7 +79,7 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 		apps[home] = codex.New(home, cfg.CodexBin)
 	}
 	b := &Backend{
-		agents: map[string]launch{}, jobs: map[string]bool{}, recovered: map[string]bool{}, asks: map[string]asking{}, waiting: map[string]chan contract.AgentResult{},
+		agents: map[string]launch{}, jobs: map[string]bool{}, recovered: map[string]bool{}, settled: map[string]time.Time{}, asks: map[string]asking{}, waiting: map[string]chan contract.AgentResult{},
 		threads: apps, agyWakes: map[string]agyWake{}, delivering: map[string]bool{}, turns: map[string]countedTurn{}, links: map[string]replyLink{},
 		endpoints: make(map[string]endpoint), ack: client.Ack, cfg: cfg, sessions: sessions, relays: relays, client: client,
 		members: make(map[string]member), localHops: make(map[[2]string]int64), wake: make(chan struct{}, 1),

@@ -68,7 +68,7 @@ func (b *Backend) Start(parent context.Context, store *state.Store, socketDir st
 	ctx, cancel := context.WithCancel(parent)
 	b.ctx = ctx
 	var workers sync.WaitGroup
-	b.runAgents()
+	workers.Go(func() { b.runAgentWork(ctx) })
 	for _, watcher := range b.threads {
 		workers.Go(func() { watcher.Watch(ctx) })
 	}

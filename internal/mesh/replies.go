@@ -100,7 +100,7 @@ func noticeEvent(item contract.EventStreamItem) (notice, error) {
 
 func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, n notice) error {
 	if a, ok := b.agent(n.session); ok {
-		if _, answer := a.Answers[n.messageID]; answer || a.State == "idle" || a.State == "closing" || !a.active() {
+		if _, answer := a.Answers[n.messageID]; answer || a.State == "idle" || !a.open() {
 			slog.Info("agent notice suppressed", "session", n.session, "kind", n.kind)
 			return nil
 		}
@@ -184,7 +184,7 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 			return nil
 		}
 		a, _ := b.agent(n.session)
-		if err = b.update(a.ID, func(v *launch) { v.Notice = !v.Turn }); err != nil {
+		if err = b.update(a.ID, func(v *launch) { v.Notice = !v.Turn && status(s) == contract.PeerStatusIdle }); err != nil {
 			return err
 		}
 	}
