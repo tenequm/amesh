@@ -137,16 +137,7 @@ func (d *daemon) confirmTurn(ctx context.Context, root *os.Root, file string, of
 // SDK lanes driven by other agents write the same, so they still need an explicit human origin. T3 Code
 // prefixes a prompt another thread, a scheduled task or its tools sent with a "[T3 Code: " sender note.
 func humanOrigin(o origin, s registry.Session, prompt string) bool {
-	return o.Kind == "human" || (o.Kind == "" && s.Entrypoint == registry.T3Entrypoint && !t3SenderNoted(prompt))
-}
-
-const t3SenderNote = "[T3 Code: "
-
-// T3 Code's ultrathink effort puts "Ultrathink:\n" before the note, and a context handoff puts the history
-// before "\n\nUser message:\n" and the note.
-func t3SenderNoted(prompt string) bool {
-	prompt = strings.TrimPrefix(prompt, "Ultrathink:\n")
-	return strings.HasPrefix(prompt, t3SenderNote) || strings.Contains(prompt, "\n\nUser message:\n"+t3SenderNote)
+	return o.Kind == "human" || (o.Kind == "" && s.Entrypoint == registry.T3Entrypoint && !registry.T3SenderNoted(prompt))
 }
 
 // Consume complete JSONL records only. Claude can append the rest of a row between polls.

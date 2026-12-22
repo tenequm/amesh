@@ -53,6 +53,8 @@ type daemon struct {
 type registration struct {
 	key    registry.Key
 	parent string
+	// bindAgy joins the mesh once a hook names the conversation of the pipe's agy process.
+	bindAgy func(context.Context, registry.Session) error
 }
 
 type peerPID struct{}
@@ -214,12 +216,18 @@ const (
 	pipeAdmissionPoll = 100 * time.Millisecond
 )
 
+// A Claude Code or Codex session started by agy may not be registered yet, so agy only answers for its direct children.
+var errAgyPending = errors.New("agy did not start this pipe directly, or its directory is unknown")
+
 func (d *daemon) resolvePipe(ctx context.Context, pid int) (registry.Session, error) {
 	deadline := time.Now().Add(pipeAdmissionWait)
 	for {
 		s, err := d.registry.Resolve(ctx, pid)
 		remaining := time.Until(deadline)
-		if !registry.PendingEntry(err) || pid <= 0 || remaining <= 0 {
+		if err == nil && s.Agy && (s.CWD == "" || pid != s.PID && !d.registry.Child(pid, s.PID)) {
+			err = errAgyPending
+		}
+		if !registry.PendingEntry(err) && !errors.Is(err, errAgyPending) || pid <= 0 || remaining <= 0 {
 			return s, err
 		}
 		select {
@@ -257,8 +265,11 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s, err = d.resolvePipe(r.Context(), pid)
 	}
+	if err == nil && s.Agy && parent != "" {
+		err = errors.New("agy cannot be a lane child")
+	}
 	if err != nil {
-		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code or Codex session.")
+		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code, Codex or agy session.")
 		return
 	}
 	if parent == "" {
@@ -270,7 +281,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if id := r.URL.Query().Get("t3Thread"); id != "" && parent == "" && codex == nil && s.Entrypoint == registry.T3Entrypoint {
-		// A Claude session started inside a T3 thread inherits its entrypoint and thread id, so only a top-level process may claim the thread.
+		// A session started inside a T3 thread inherits its entrypoint and thread id, so only a top-level process may claim the thread.
 		if nested, e := d.registry.Nested(r.Context(), s.PID); e == nil && !nested {
 			s.T3ThreadID = id
 		} else {
@@ -278,7 +289,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var handle io.Closer
-	if parent == "" && (codex == nil || s.Codex) {
+	if parent == "" && (codex == nil || s.Codex) && (!s.Agy || s.T3ThreadID != "" || s.SessionID != "" && s.Entrypoint != registry.T3Entrypoint) {
 		handle, err = d.mesh.Connect(r.Context(), s)
 	} else if parent != "" {
 		handle, err = d.lane.Connect(r.Context(), s, parent)
@@ -288,9 +299,11 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var bindMu sync.Mutex
+	closed := false
 	defer func() {
 		bindMu.Lock()
 		defer bindMu.Unlock()
+		closed = true
 		if handle != nil {
 			_ = handle.Close()
 		}
@@ -304,7 +317,43 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	stop := context.AfterFunc(d.ctx, func() { _ = conn.Close() })
 	defer stop()
-	reg := &registration{s.Key, parent}
+	// The caller holds bindMu.
+	bind := func(ctx context.Context, current registry.Session) error {
+		if handle != nil && s.MeshKey() == current.MeshKey() {
+			return nil
+		}
+		if handle != nil {
+			_ = handle.Close()
+			handle = nil
+		}
+		next, e := d.mesh.Connect(ctx, current)
+		if e != nil {
+			return e
+		}
+		handle, s = next, current
+		return nil
+	}
+	reg := &registration{key: s.Key, parent: parent}
+	if s.Agy {
+		key, thread := s.Key, s.T3ThreadID
+		reg.bindAgy = func(ctx context.Context, current registry.Session) error {
+			if current.Key != key || current.Entrypoint == registry.T3Entrypoint && thread == "" {
+				return errors.New("registered caller changed")
+			}
+			current.T3ThreadID = thread
+			bindMu.Lock()
+			defer bindMu.Unlock()
+			if closed {
+				return nil
+			}
+			// The mesh drops a member while its directory is excluded, or when a second process that had the conversation exits.
+			if handle != nil && !d.mesh.IsMember(key) {
+				_ = handle.Close()
+				handle = nil
+			}
+			return bind(ctx, current)
+		}
+	}
 	d.mu.Lock()
 	d.pipes[reg] = struct{}{}
 	d.mu.Unlock()
@@ -333,24 +382,30 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			if d.meshExcluded(current) {
 				return registry.Session{}, errors.New("amesh is turned off for this directory")
 			}
-			if handle == nil || s.SessionID != current.SessionID {
-				if handle != nil {
-					_ = handle.Close()
-					handle = nil
-				}
-				handle, e = d.mesh.Connect(ctx, current)
-				if e != nil {
-					return registry.Session{}, e
-				}
-				s = current
-				d.mu.Lock()
-				reg.key = s.Key
-				d.mu.Unlock()
+			if e = bind(ctx, current); e != nil {
+				return registry.Session{}, e
 			}
+			d.mu.Lock()
+			reg.key = s.Key
+			d.mu.Unlock()
 			if meta.Turn != "" && meta.Trigger == "user" && meta.Message == "" {
 				current.HumanTurn = meta.Turn
 				_ = d.mesh.HumanTurn(ctx, current)
 			}
+			return current, nil
+		}
+		if reg.bindAgy != nil {
+			current, e := d.registry.AgyCall(reg.key, mcpserver.AgyCall(ctx))
+			if e != nil {
+				return registry.Session{}, e
+			}
+			if d.meshExcluded(current) {
+				return registry.Session{}, errors.New("amesh is turned off for this directory")
+			}
+			if e = reg.bindAgy(ctx, current); e != nil {
+				return registry.Session{}, e
+			}
+			_ = d.mesh.HumanTurn(ctx, current)
 			return current, nil
 		}
 		current, e := d.registry.Resolve(ctx, pid)

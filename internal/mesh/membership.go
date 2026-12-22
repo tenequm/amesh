@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -21,7 +22,6 @@ const t3IdleTTL = 24 * time.Hour
 
 type member struct {
 	idleSince                    time.Time
-	humanTurn                    string
 	session                      registry.Session
 	address                      string
 	pipes                        int
@@ -30,7 +30,7 @@ type member struct {
 }
 
 func (b *Backend) eligible(s registry.Session) bool {
-	return !s.MeshExcluded(b.cfg.ExcludeRoots) && (s.T3ThreadID == "" || slices.Contains(b.cfg.ClaudeConfigDirs, s.ConfigDir))
+	return !s.MeshExcluded(b.cfg.ExcludeRoots) && (s.T3ThreadID == "" || s.Agy || slices.Contains(b.cfg.ClaudeConfigDirs, s.ConfigDir))
 }
 
 func (b *Backend) member(key string) (member, bool) {
@@ -47,7 +47,7 @@ func (b *Backend) IsMember(key registry.Key) bool {
 		return true
 	}
 	for _, m := range b.members {
-		if m.hosted && m.session.T3ThreadID != "" && m.session.Key == key && m.idleSince.IsZero() {
+		if m.hosted && m.session.Key == key && m.idleSince.IsZero() {
 			return true
 		}
 	}
@@ -99,10 +99,13 @@ func (b *Backend) persist(key string, m member) error {
 	if m.session.Codex {
 		row.ThreadID = m.session.SessionID
 	}
+	if m.session.Agy && m.session.T3ThreadID == "" {
+		row.Agy = state.AgyMember{ID: m.session.SessionID, DataDir: m.session.AgyData, CWD: m.session.CWD}
+	}
 	if m.session.T3ThreadID != "" {
 		s := m.session
 		row.T3 = state.T3Member{ID: s.T3ThreadID, CWD: s.CWD, IdleSince: m.idleSince, Session: state.T3Session{
-			SessionID: s.SessionID, Name: s.Name, NameSource: s.NameSource, Project: s.Project, Entrypoint: s.Entrypoint, ClaudeCode: s.Version, StartedAt: s.StartedAt,
+			SessionID: s.SessionID, Name: s.Name, NameSource: s.NameSource, Project: s.Project, Entrypoint: s.Entrypoint, ClaudeCode: s.Version, StartedAt: s.StartedAt, Agy: s.Agy,
 		}}
 	}
 	return b.store.PutMember(row)
@@ -112,6 +115,18 @@ func (b *Backend) restore(ctx context.Context) error {
 	saved, err := b.store.Members()
 	if err != nil {
 		return err
+	}
+	conversations := map[registry.Key]int{}
+	for _, row := range saved {
+		if row.Agy.ID != "" {
+			conversations[registry.Key{PID: row.PID, ProcStart: row.ProcStart}]++
+		}
+	}
+	for _, row := range saved {
+		// A conversation that the process left keeps its row until the hub ends it. Then only the next hook can name the current one.
+		if key := (registry.Key{PID: row.PID, ProcStart: row.ProcStart}); row.Agy.ID != "" && conversations[key] == 1 {
+			b.sessions.AdoptAgy(key, row.Agy.ID, row.Agy.DataDir, row.Agy.CWD)
+		}
 	}
 	live, err := b.sessions.Snapshot(ctx)
 	if err != nil {
@@ -131,6 +146,10 @@ func (b *Backend) restore(ctx context.Context) error {
 			s = registry.Session{Key: key, Codex: true, SessionID: row.ThreadID}
 			ok = false
 		}
+		if row.Agy.ID != "" && (!ok || s.SessionID != row.Agy.ID) {
+			ok = false
+			s = registry.Session{Agy: true, SessionID: row.Agy.ID, AgyData: row.Agy.DataDir, CWD: row.Agy.CWD}
+		}
 		if !ok {
 			s.Key = key
 			s.ConfigDir = row.ConfigDir
@@ -141,7 +160,7 @@ func (b *Backend) restore(ctx context.Context) error {
 			m.session = registry.Session{
 				Key: key, T3ThreadID: row.T3.ID, CWD: row.T3.CWD, ConfigDir: row.ConfigDir,
 				SessionID: req.SessionID, Name: req.Name, Project: req.Project, NameSource: req.NameSource,
-				Entrypoint: req.Entrypoint, Version: req.ClaudeCode, StartedAt: req.StartedAt,
+				Entrypoint: req.Entrypoint, Version: req.ClaudeCode, StartedAt: req.StartedAt, Agy: req.Agy,
 			}
 			if current := m.bindProcess(s); ok && current.T3ThreadID != "" {
 				m.session = current
@@ -194,15 +213,16 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
-	if s.T3ThreadID != "" && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
+	if s.T3ThreadID != "" && !s.Agy && !m.session.Agy && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
 		// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
+		// Only T3 Code starts agy with a thread's arguments, so there the newest process takes it.
 		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
 			s.T3ThreadID = ""
 			key = s.MeshKey()
 			m = b.members[key]
 		}
 	}
-	if (m.session.Codex && (!s.Codex || m.session.SessionID != s.SessionID)) || (m.session.PID != 0 && m.session.T3ThreadID != s.T3ThreadID) {
+	if m.session.T3ThreadID == "" && m.session.Threaded() && (m.session.Codex != s.Codex || m.session.Agy != s.Agy || m.session.SessionID != s.SessionID) || m.session.PID != 0 && m.session.T3ThreadID != s.T3ThreadID {
 		return nil, errors.New("thread key collision")
 	}
 	if m.session.Key != s.Key {
@@ -246,19 +266,24 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 		b.members[key] = v
 		b.mu.Unlock()
 		if s.Codex && v.pipes == 0 {
-			b.endpointMu.Lock()
-			_, hosted := b.member(key)
-			ep, exists := b.endpoints[key]
-			if !hosted && exists {
-				delete(b.endpoints, key)
-			}
-			b.endpointMu.Unlock()
-			if !hosted && exists {
-				_ = ep.listener.Close()
-			}
+			b.releaseNative(key)
 		}
 		b.changed()
 	})}, nil
+}
+
+// releaseNative closes a thread's native relay unless the thread is hosted again.
+func (b *Backend) releaseNative(key string) {
+	b.endpointMu.Lock()
+	_, hosted := b.member(key)
+	ep, exists := b.endpoints[key]
+	if !hosted && exists {
+		delete(b.endpoints, key)
+	}
+	b.endpointMu.Unlock()
+	if !hosted && exists {
+		_ = ep.listener.Close()
+	}
 }
 
 func (b *Backend) localAddress(s registry.Session) string {
@@ -287,7 +312,8 @@ func status(s registry.Session) contract.PeerStatus {
 }
 
 func registration(s registry.Session) contract.SessionRegisterRequest {
-	return contract.SessionRegisterRequest{SessionID: s.SessionID, Name: s.Name, NameSource: s.NameSource, Entrypoint: s.Entrypoint, StartedAt: s.StartedAt, Project: s.Project, Status: string(status(s)), ClaudeCode: s.Version}
+	// A T3 Code thread is known before agy names its conversation.
+	return contract.SessionRegisterRequest{SessionID: cmp.Or(s.SessionID, s.T3ThreadID), Name: s.Name, NameSource: s.NameSource, Entrypoint: s.Entrypoint, StartedAt: s.StartedAt, Project: s.Project, Status: string(status(s)), ClaudeCode: s.Version}
 }
 
 func registeredFields(log string, req contract.SessionRegisterRequest) state.Registration {
@@ -349,8 +375,7 @@ func (b *Backend) end(ctx context.Context, key string, reason contract.SessionEn
 		return b.persist(key, m)
 	}
 	if err = b.store.DeleteMember(key); err == nil {
-		delete(b.members, key)
-		b.forgetLocalHops(key)
+		b.forgetMember(key, m.session)
 	}
 	return err
 }
@@ -374,7 +399,7 @@ func (b *Backend) reconcile(ctx context.Context) error {
 		return err
 	}
 	for _, s := range live.Sessions {
-		if s.Codex {
+		if s.Threaded() {
 			if e := b.HumanTurn(ctx, s); e != nil {
 				slog.Warn("mesh human turn update failed", "error", e)
 			}
@@ -399,6 +424,9 @@ func (b *Backend) reconcile(ctx context.Context) error {
 			continue
 		}
 		m := obs.member
+		if m.session.Agy && !m.hosted {
+			b.releaseNative(key)
+		}
 		changed = changed || obs.heartbeat
 		if local {
 			continue
@@ -493,16 +521,15 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 		m.markIdle()
 		m.hosted = m.withinIdleTTL() && b.eligible(m.session)
 	default:
-		m.hosted = m.pipes > 0 && !m.session.Codex
+		m.hosted = m.pipes > 0 && !m.session.Threaded()
 	}
 	if local && !m.hosted && (m.pipes == 0 || m.session.T3ThreadID != "") {
 		if err := b.store.DeleteMember(key); err != nil {
 			return nil, err
 		}
-		delete(b.members, key)
-		b.forgetLocalHops(key)
+		b.forgetMember(key, m.session)
 	} else {
-		if m.session.T3ThreadID != "" && m != prior {
+		if m.session.T3ThreadID != "" && m != prior || m.address != prior.address {
 			if err := b.persist(key, m); err != nil {
 				return nil, err
 			}
@@ -523,6 +550,7 @@ func (b *Backend) runPresence(ctx context.Context) {
 			slog.Warn("mesh presence update failed", "error", err)
 		}
 		b.flushThreadReplies(ctx)
+		b.wakeHeldAgy(ctx)
 		select {
 		case <-ctx.Done():
 			return

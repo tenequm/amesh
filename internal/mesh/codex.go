@@ -131,7 +131,7 @@ func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.D
 
 func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
 	render := d.ThreadText
-	if idleT3(s) {
+	if viaT3(s) {
 		render = d.NativeText
 	}
 	content, err := render()
@@ -139,14 +139,14 @@ func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay
 		return false, err
 	}
 	kind := "message"
-	if idleT3(s) {
+	if viaT3(s) || s.Agy {
 		kind = state.ThreadMessage
 	}
 	if d.Notice {
 		kind = "notice"
 	}
 	app := b.threads[s.ConfigDir]
-	if !idleT3(s) && app == nil {
+	if !viaT3(s) && !s.Agy && app == nil {
 		return false, errors.New("unknown Codex home")
 	}
 	claimed, err := b.store.BeginWrite(d.Log, d.ID, d.Session, time.Now().Add(relay.Retention), kind)
@@ -154,10 +154,13 @@ func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay
 		return false, err
 	}
 	var queued bool
-	if idleT3(s) {
+	switch {
+	case viaT3(s):
 		err = b.queueT3(ctx, s.T3ThreadID, content)
 		queued = err == nil
-	} else {
+	case s.Agy:
+		queued, err = b.holdAgy(ctx, s, d.ID, content)
+	default:
 		queued, err = app.Deliver(ctx, s.SessionID, d.ID, content, func() bool {
 			current, ok, e := b.liveSession(ctx, s.MeshKey())
 			return ok && e == nil && current.Key == s.Key && current.ConfigDir == s.ConfigDir
@@ -199,12 +202,12 @@ func (b *Backend) nativeThreadAddress(s registry.Session) (string, error) {
 			return resolveErr
 		}
 		target, ok := b.member(key)
-		if !ok || sender.PID != e.Peer.PID || sender.Codex || sender.SocketPath == "" || envelope.Address(sender.SocketPath) != e.From {
+		if !ok || sender.PID != e.Peer.PID || sender.Threaded() || sender.SocketPath == "" || envelope.Address(sender.SocketPath) != e.From {
 			return os.ErrPermission
 		}
 		result, sendErr := b.SendMessage(ctx, sender, mcpserver.SendArgs{To: target.address, Message: e.Message.Body})
 		if sendErr == nil && !result.Accepted {
-			return errors.New("native Codex reply refused")
+			return errors.New("native reply refused")
 		}
 		return sendErr
 	})

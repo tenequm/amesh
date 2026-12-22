@@ -451,7 +451,7 @@ paths:
         - name: t3Thread
           in: query
           required: false
-          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint and no other Claude session among its ancestors, so a session started inside a T3 thread keeps its own process identity. While the thread's Claude process is still running, another process reporting the same thread keeps its own process identity too. The pipe omits the parameter when the id does not match the pattern, and retries once without it when the daemon refuses the upgrade with 400. Lane pipes omit it.
+          description: The mesh pipe reports its inherited T3CODE_THREAD_ID on initial connection and reconnect. The daemon uses it only for a kernel-resolved Claude session with the t3-code registry entrypoint, or an agy process that T3 Code started, with no other Claude Code or agy session among its ancestors, so a session started inside a T3 thread keeps its own process identity. While the thread's Claude process is still running, another Claude process reporting the same thread keeps its own process identity too. The newest agy process takes the thread. The pipe omits the parameter when the id does not match the pattern, and retries once without it when the daemon refuses the upgrade with 400. Lane pipes omit it.
           schema: {type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$'}
         - name: reconnect
           in: query
@@ -486,7 +486,8 @@ paths:
                 localBadRequest: {$ref: '#/components/examples/localBadRequest'}
         '403':
           description: |-
-            The caller is not a Claude Code session, or it is a mesh pipe in an excluded
+            The caller is not a Claude Code, Codex or agy session, or it is an agy lane pipe, a pipe
+            that agy did not start directly, or a mesh pipe in an excluded
             directory or from a config dir other than the first in `AMESH_CLAUDE_CONFIG_DIRS`.
             On an initial `not_in_session` refusal, the pipe retries with the original arguments
             for up to 10 seconds from the first dial. On exhaustion or an `excluded` refusal,
@@ -506,10 +507,11 @@ paths:
     post:
       tags: [daemon]
       operationId: postHook
-      summary: Claude Code hook input, forwarded by amesh hook (D24, R15, *proposed*)
+      summary: Claude Code or agy hook input, forwarded by amesh hook (D24, R15, *proposed*)
       description: |-
         `amesh hook` is a pipe like `amesh mcp`: it posts its stdin (the hook input) here,
-        prints the response body to stdout on `200` and nothing otherwise, and always exits 0.
+        prints the response body to stdout on `200` and nothing otherwise (`{}` for agy), and always
+        exits 0.
         The daemon identifies the session by the kernel peer pid at accept time (the hook's
         parent is the session's `claude`). One endpoint serves both hooks, by
         `hook_event_name`:
@@ -518,7 +520,7 @@ paths:
           entry, or from a session that is not a mesh member, is `204`; anything else is `202`,
           and the daemon then must confirm it against the transcript (`origin.kind == "human"`
           on that prompt's row, or no `origin.kind` at all from a top-level `t3-code` session (no Claude
-          session among its ancestors),
+          Code or agy session among its ancestors),
           which writes its user's prompts without one, unless the prompt carries T3 Code's
           `[T3 Code: ` sender note for a prompt another thread, a scheduled task or its tools
           sent (at its start, after an `Ultrathink:` line, or after a context handoff's
@@ -535,7 +537,17 @@ paths:
           `tool_input.to` that is one of the daemon's relay addresses, `200` with the deny;
           otherwise `204`.
 
-        Every hook input's `permission_mode` is kept per session as its real class (R13):
+        Antigravity CLI (agy) hooks use the same command and endpoint. The daemon tells them apart by
+        the agy process above the hook, and the schemas below cover only Claude Code's hooks:
+
+        - `PreInvocation`: `200` with `injectSteps` holding the messages that wait for this
+          conversation, one `systemMessage` each; `204` when none wait.
+        - `Stop` with `terminationReason` `NO_TOOL_CALL`: `200` with `decision: continue` and
+          the waiting messages as `reason`; `204` when none wait or the turn ended otherwise.
+        - A subagent (`rootConversationId` differs from `conversationId`) gets `204`. On any
+          answer but `200`, `amesh hook` prints `{}`, which agy takes as no action.
+
+        Every Claude Code hook input's `permission_mode` is kept per session as its real class (R13):
         `bypassPermissions` is `bypass`, anything else `prompting`.
       security: []
       requestBody:
@@ -549,7 +561,7 @@ paths:
               hookGuardSubagentSendMessage: {$ref: '#/components/examples/hookGuardSubagentSendMessage'}
       responses:
         '200':
-          description: Hook output for Claude Code, printed as is.
+          description: Hook output for Claude Code or agy, printed as is.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/HookOutputPreToolUse'}
@@ -567,7 +579,7 @@ paths:
               examples:
                 localBadRequest: {$ref: '#/components/examples/localBadRequest'}
         '403':
-          description: The caller is not a Claude Code session.
+          description: The caller is not a Claude Code or agy session.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/LocalError'}
@@ -788,7 +800,7 @@ components:
       type: string
       pattern: '^pm_[A-Za-z0-9_-]{22}$'
     SessionKey:
-      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). For a T3 Code session whose reported thread ID the daemon binds (see the t3Thread parameter), hash the ASCII bytes t3, one zero byte, and the thread ID with SHA-256 instead. Codex hashes its canonical thread UUID text with SHA-256. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places thread-derived keys outside the kernel PID range.'
+      description: 'Claude Code uses <pid> + "-" + the first 8 hex of SHA-256(procStart). For a T3 Code session whose reported thread ID the daemon binds (see the t3Thread parameter), hash the ASCII bytes t3, one zero byte, and the thread ID with SHA-256 instead. Codex hashes its canonical thread UUID text with SHA-256. An Antigravity CLI conversation hashes the ASCII bytes agy, one zero byte, and its conversation UUID; in a T3 Code thread it uses the thread ID like Claude Code. The decimal prefix is 2^32 plus the first four digest bytes as a big-endian unsigned integer. The suffix is bytes 4 through 7 as lowercase hex. This preserves the hub key grammar across resume and places thread-derived keys outside the kernel PID range.'
       type: string
       pattern: '^[1-9][0-9]{0,9}-[0-9a-f]{8}$'
     EndpointId:
@@ -822,10 +834,10 @@ components:
       x-amesh-open: true
       enum: [idle, busy, offline]
     Kind:
-      description: The local directory identifies a Codex thread as codex. Hubs can represent all registered sessions as session.
+      description: The local directory identifies a Codex thread as codex and an Antigravity CLI conversation as agy. Hubs can represent all registered sessions as session.
       type: string
       x-amesh-open: true
-      enum: [agent, session, codex]
+      enum: [agent, session, codex, agy]
     Epoch:
       description: A connection epoch (contract.md section 5); it changes only when the daemon process holding it changes. Every write and the stream carry the live one; any other answers 409 superseded (A2).
       type: integer
@@ -1008,13 +1020,13 @@ components:
       required: [epoch, sessionId, name, nameSource, project, status, entrypoint, claudeCode, startedAt]
       properties:
         epoch: {$ref: '#/components/schemas/Epoch'}
-        sessionId: {type: string, description: "The Claude Code session id (it changes on /clear) or the stable Codex thread UUID."}
+        sessionId: {type: string, description: "The Claude Code session id (it changes on /clear), the stable Codex thread UUID or the agy conversation UUID (the thread ID until T3 Code's agy names its conversation)."}
         name: {type: string, description: "The registry's name, before address normalisation."}
         nameSource: {type: string, description: 'user or derived (open set).'}
         project: {type: string, description: 'The project name (contract.md section 7).'}
         status: {type: string, enum: [idle, busy], x-amesh-open: false, description: "An omitted registry status defaults to busy. Of explicit statuses, idle maps to idle and other nonempty strings map to busy. Later changes travel in the heartbeat (A2)."}
-        entrypoint: {type: string, description: 'cli, sdk-cli, t3-code or codex (open set).'}
-        claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex thread."}
+        entrypoint: {type: string, description: 'cli, sdk-cli, t3-code, codex or agy (open set).'}
+        claudeCode: {type: string, description: "The Claude Code version, or an empty string for a Codex or agy session."}
         startedAt: {$ref: '#/components/schemas/Ms'}
     SessionInfo:
       type: object
@@ -1195,7 +1207,8 @@ components:
         accepted (written to the inbox, no negative receipt within acceptWindowMs; for an agent
         target, written into its hub session, A2; for Codex, acknowledged by turn/start or thread/queue/add;
         for an idle hosted T3 thread, queued by a successful t3 thread send with the native
-        user envelope on stdin; final); held (Claude Code holds it for
+        user envelope on stdin; for agy, stored until the session's next hook takes it, for up to 25
+        hours; final); held (Claude Code holds it for
         approval); delivered, denied, expired (final, from a hold); refused (the session
         refuses peers; final); dropped (with a reason; final); unknown (written into the inbox and
         still open when the daemon restarted; final, never told, D25). Open set: an unknown state
@@ -1214,7 +1227,8 @@ components:
         have arrived; A1); route_failed (the hub could not write it into the agent's hub
         session, A1; for an idle hosted T3 thread, nothing was sent because the t3 CLI
         failed (thread show or thread send) or the thread is waiting on its user's answer, which a
-        send would supply). Open set.
+        send would supply; for agy, the message could not be stored, 64 were already waiting, or the
+        session had just ended). Open set.
       type: string
       x-amesh-open: true
       enum: [rate-limited, queue-full, duplicate, hop-loop, hop-runaway, oversized, session_gone, unknown_session, queue_expired, ended, interrupted, route_failed]
@@ -1480,7 +1494,7 @@ components:
         line before the closing tag. For a delivery from the hub it names the peer's address and the
         conversation's endpoint id:
         (amesh: <name> cannot see what you write here. To answer, call send_message with to="<address>" and reply_to="<endpoint id>".)
-        A same-machine conversation involving Codex uses the message UUID as reply_to. For two Claude Code sessions it names only the address:
+        A same-machine conversation involving Codex or agy uses the message UUID as reply_to. For two Claude Code sessions it names only the address:
         (amesh: <name> cannot see what you write here. To answer, call send_message with to="<address>".)
         A sender with no assigned address gets the native line, SendMessage with the frame's exact
         from address. send_message with reply_to is sent to that endpoint exactly as a native reply
@@ -2020,8 +2034,8 @@ components:
           c3n-MHUOLraqLSy4lX8rIw
           deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIC7HTuRwlO4z-9CNzSrtBKH8cARcYNE1VBjt63yGEhPvAiEAvlvMco8QTTH0SBdGYskcPIM329dhplcrauloiyUEBCE
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIC7HTuRwlO4z-9CNzSrtBKH8cARcYNE1VBjt63yGEhPvAiEAvlvMco8QTTH0SBdGYskcPIM329dhplcrauloiyUEBCE
+        signature: MEUCIDaSrFGWufn19a-2HZJq1ds8OiC0GqHC0HTlIIY0d3e5AiEA23edjPK0N2738-vV6_qqEhBflIz0Aub3kyecYK9Ikd8
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=c3n-MHUOLraqLSy4lX8rIw,bh=deb49541799facb6913807e1cffdab2dbcdefe077a77fbab1ae0173fc48aa32b,s=MEUCIDaSrFGWufn19a-2HZJq1ds8OiC0GqHC0HTlIIY0d3e5AiEA23edjPK0N2738-vV6_qqEhBflIz0Aub3kyecYK9Ikd8
         signatureValid: true
     sigEventsConnect:
       summary: 'Valid, GET /peer/events'
@@ -2045,8 +2059,8 @@ components:
           gDZl6DWT3atXh6Z_x2AT1A
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIA1LEXmvulTPqH_q1vMvPfT5xCE75fzgACJRu-xyq4WiAiEAw-OCC3gfaOjBT7aHOqnZzZtSYPgdrZjyQfUOqE0OXFU
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIA1LEXmvulTPqH_q1vMvPfT5xCE75fzgACJRu-xyq4WiAiEAw-OCC3gfaOjBT7aHOqnZzZtSYPgdrZjyQfUOqE0OXFU
+        signature: MEYCIQCXiVIWFajYM7l2INxEB3_DNq3Qbumfzl-A5X2UjtZt0wIhAIvDWXg0iC0DT5loZj1qOu4txp89c_CzG2ImkncJqutZ
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=gDZl6DWT3atXh6Z_x2AT1A,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQCXiVIWFajYM7l2INxEB3_DNq3Qbumfzl-A5X2UjtZt0wIhAIvDWXg0iC0DT5loZj1qOu4txp89c_CzG2ImkncJqutZ
         signatureValid: true
     sigGetPeersFilter:
       summary: 'Valid, GET /peer/peers with a filter'
@@ -2070,8 +2084,8 @@ components:
           4eIavNJcFsJcPJOWdcqsfg
           e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEYCIQC2hLtVm3n1NZuGzoZ1_9KvqmNHq9Cl29V8O3fhEPVPcgIhAOtLlTX-9dIHZBGIQqcC_LDKx8M55_YL6UwwfRZ3D4Lm
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEYCIQC2hLtVm3n1NZuGzoZ1_9KvqmNHq9Cl29V8O3fhEPVPcgIhAOtLlTX-9dIHZBGIQqcC_LDKx8M55_YL6UwwfRZ3D4Lm
+        signature: MEUCIGR8btigq14dtwBw8_-t-EPtYQoZD_ZqybBVC_m_f_1HAiEAkU_xuIRTK_ZUdWUiokuWG_Drw7R06vZAZ-NqhgYwSRg
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=4eIavNJcFsJcPJOWdcqsfg,bh=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,s=MEUCIGR8btigq14dtwBw8_-t-EPtYQoZD_ZqybBVC_m_f_1HAiEAkU_xuIRTK_ZUdWUiokuWG_Drw7R06vZAZ-NqhgYwSRg
         signatureValid: true
     sigPostMessage:
       summary: 'Valid, POST /peer/messages'
@@ -2095,8 +2109,8 @@ components:
           f302A6d7AdJeQ4Xd1umgBQ
           76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEUCIQDwLJ1VwSfqJkbKMKYciwK4EUbHcXbp6E1KE1nURr_9pQIgKFSAt5foTUlkCkXaZzcj4ueDyqEjfuJUZpt9ZU0U7Eg
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIQDwLJ1VwSfqJkbKMKYciwK4EUbHcXbp6E1KE1nURr_9pQIgKFSAt5foTUlkCkXaZzcj4ueDyqEjfuJUZpt9ZU0U7Eg
+        signature: MEUCIGycObwUVxUovYQdJ1p3AbOCYncpGjYIQSe4ygfUCXvyAiEA0faHdGt8ojzLBGHCf_CoEZAQbkk_w9BoFAZVE55CgkA
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=f302A6d7AdJeQ4Xd1umgBQ,bh=76db4cfdc10521c2f1982f653a93d238c0cad37f4a503b74c39395cad2195a82,s=MEUCIGycObwUVxUovYQdJ1p3AbOCYncpGjYIQSe4ygfUCXvyAiEA0faHdGt8ojzLBGHCf_CoEZAQbkk_w9BoFAZVE55CgkA
         signatureValid: true
     sigBadChangedBody:
       summary: 'Tampered body, must not verify'
@@ -2120,8 +2134,8 @@ components:
           agYlKuRtFDQDhynLE0sM7g
           316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe
           pm_PCly-PiMxyo5IXRSo4i70g
-        signature: MEQCIEgRocAkzUnVDfzGgnjmBcAzSU6_igpJbxs3S7rn1dj-AiBRDpbcL9wGTZEtrFSCNetV0c2QsN1ZHyeQmraBwZdg4g
-        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEQCIEgRocAkzUnVDfzGgnjmBcAzSU6_igpJbxs3S7rn1dj-AiBRDpbcL9wGTZEtrFSCNetV0c2QsN1ZHyeQmraBwZdg4g
+        signature: MEUCID6yVU3dYOU8NLOaIJjNWOdMxnYD-s2BCSyMLa-Ye7TuAiEAwV8rjsYG0wI3K0ECSm16WAz18c0b5_k3KyV13WgMVY8
+        authorization: Amesh-Sig v=1,p=1,d=pm_PCly-PiMxyo5IXRSo4i70g,t=1795089600,n=agYlKuRtFDQDhynLE0sM7g,bh=316617b4958f908dab2628f1f4ca40f868faebb9f472285206876be6efea4fbe,s=MEUCID6yVU3dYOU8NLOaIJjNWOdMxnYD-s2BCSyMLa-Ye7TuAiEAwV8rjsYG0wI3K0ECSm16WAz18c0b5_k3KyV13WgMVY8
         signatureValid: false
         note: Signed over the original body hash; the header carries the changed body hash, so the signature does not verify.
     envAgentMessage:
@@ -3288,7 +3302,7 @@ components:
       x-amesh-schema: LocalError
       dataValue:
         error: not_in_session
-        message: This only works inside a Claude Code session.
+        message: This only works inside a Claude Code, Codex or agy session.
     localExcluded:
       summary: 'A mesh pipe under AMESH_EXCLUDE or from a non-first config dir'
       x-amesh-status: 403

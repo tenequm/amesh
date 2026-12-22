@@ -21,3 +21,17 @@ func process(pid int) (int, string, error) {
 	parent, err := strconv.Atoi(fields[1])
 	return parent, fields[19], err
 }
+
+func command(pid int) (string, []string, error) {
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return "", nil, err
+	}
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil {
+		return "", nil, err
+	}
+	args := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+	// An updated agy leaves its running executable deleted, with the new one at the same path.
+	return strings.TrimSuffix(exe, " (deleted)"), args[1:], nil
+}

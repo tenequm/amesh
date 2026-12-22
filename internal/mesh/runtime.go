@@ -99,7 +99,7 @@ func (b *Backend) Start(parent context.Context, store *state.Store, socketDir st
 			slog.Warn("mesh stream stopped", "error", streamErr)
 		}
 	})
-	return sync.OnceValue(func() error { cancel(); workers.Wait(); b.closeEndpoints(); return store.Close() }), nil
+	return sync.OnceValue(func() error { cancel(); workers.Wait(); b.wakes.Wait(); b.closeEndpoints(); return store.Close() }), nil
 }
 
 // Expiry notices still need the public machine id when a restarted daemon

@@ -1,11 +1,11 @@
 # amesh
 
-`amesh` lets Claude Code and Codex sessions message each other through a per-machine daemon and a stdio MCP server (`amesh mcp`).
+`amesh` lets Claude Code, Codex and Antigravity CLI (`agy`) sessions message each other through a per-machine daemon and a stdio MCP server (`amesh mcp`).
 
 It has two modes:
 
-- **Lane mode** works on one machine with no other setup. A session whose MCP server runs as `amesh mcp --parent <session id>` gets one tool, `send_to_parent`, and the session that launched it answers with a native `SendMessage`.
-- **Mesh mode** connects sessions to a hub, so they can find and message agents and Claude Code sessions on other machines with the `list_peers` and `send_message` tools. The hub is a [nanoclaw](https://github.com/tenequm/nanoclaw) host with its peer channel enabled ([docs/peer-channel.md](https://github.com/tenequm/nanoclaw/blob/main/docs/peer-channel.md)). The wire contract is [api/openapi.yaml](api/openapi.yaml).
+- **Lane mode** works on one machine with no other setup. A Claude Code session whose MCP server runs as `amesh mcp --parent <session id>` gets one tool, `send_to_parent`, and the session that launched it answers with a native `SendMessage`.
+- **Mesh mode** connects sessions to a hub, so they can find and message agents and sessions on other machines with the `list_peers` and `send_message` tools. The hub is a [nanoclaw](https://github.com/tenequm/nanoclaw) host with its peer channel enabled ([docs/peer-channel.md](https://github.com/tenequm/nanoclaw/blob/main/docs/peer-channel.md)). The wire contract is [api/openapi.yaml](api/openapi.yaml).
 
 amesh runs on macOS and Linux. Claude Code peers need a version with native cross-session messaging.
 
@@ -57,9 +57,9 @@ The `PreToolUse` hook keeps the mesh tools away from subagents. The `UserPromptS
 
 ### T3 Code threads
 
-When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint and only when no other Claude session is an ancestor of the caller, because a Claude session started inside a T3 thread inherits the variable. While the thread's Claude process runs, another process reporting the same thread keeps its own identity. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
+When T3 Code launches Claude Code, the mesh pipe reports its inherited `T3CODE_THREAD_ID` to the daemon. The daemon checks the caller against the Claude session registry and binds the ID only for the `t3-code` entrypoint and only when no other Claude Code or agy session is an ancestor of the caller, because a Claude session started inside a T3 thread inherits the variable. While the thread's Claude process runs, another Claude process reporting the same thread keeps its own identity. The thread keeps its mesh address, conversations and hop counts when T3 Code stops Claude or resumes it in another process.
 
-T3 Code writes the prompts its user types with no `origin` in the transcript. For a top-level `t3-code` session (no Claude session among its ancestors), the daemon therefore counts an unattributed prompt as a human turn unless it starts with T3 Code's `[T3 Code: ` sender note, which T3 Code adds to prompts that another thread, a scheduled task or its tools sent. T3 Code leaves the note off a prompt that starts with a slash command or a `$skill` mention, so such an agent-sent prompt still counts as human. When the user types into an idle thread, T3 Code starts Claude with the prompt before its mesh pipe connects; the daemon waits for the pipe and then resets the thread's hop limit. A prompt sent while an MCP app has set model context arrives as several text blocks and does not reset the limit.
+T3 Code writes the prompts its user types with no `origin` in the transcript. For a top-level `t3-code` session (no Claude Code or agy session among its ancestors), the daemon therefore counts an unattributed prompt as a human turn unless it starts with T3 Code's `[T3 Code: ` sender note, which T3 Code adds to prompts that another thread, a scheduled task or its tools sent. T3 Code leaves the note off a prompt that starts with a slash command or a `$skill` mention, so such an agent-sent prompt still counts as human. When the user types into an idle thread, T3 Code starts Claude with the prompt before its mesh pipe connects; the daemon waits for the pipe and then resets the thread's hop limit. A prompt sent while an MCP app has set model context arrives as several text blocks and does not reset the limit.
 
 A running Claude process receives peer messages on its native socket. After the daemon observes its exit, the thread stays listed as `idle` for 24 hours, matching the hub queue lifetime. During this window, amesh passes the same peer envelope and reply instructions to `t3 thread send <threadId> -` on stdin. A successful send means T3 Code queued the turn. Before sending, amesh reads the thread with `t3 thread show <threadId> --messages 0 --json` and sends nothing while the thread waits on its user's answer, because T3 Code would take the message as that answer: a message from the hub is dropped with `route_failed`, a send from this machine is refused with the reason, and an amesh notice is skipped. Reattaching the thread clears its idle deadline. Claude sessions without a reported thread ID follow the usual process lifetime.
 
@@ -78,6 +78,35 @@ args = ["mcp"]
 Run the daemon with access to each Codex home, `lsof`, `sqlite3` and `codex`. A launchd agent or systemd user unit gets a minimal `PATH`, so set `PATH` in the service definition to include them, and `node` too when `codex` was installed with npm. `AMESH_CODEX_BIN` can point at a native `codex` executable instead. When at least one Codex home exists, the daemon logs a warning at startup for each of these tools it cannot find. Set `AMESH_CODEX_HOMES` on the daemon when different accounts or wrappers use separate homes, for example `AMESH_CODEX_HOMES=~/.codex:~/work/.codex`. The daemon identifies a thread by its writer lock and confirms the thread ID on tool calls. The newest pipe under a shared host takes precedence while older threads remain loaded. Use the address from `list_peers` to send a message.
 
 On Codex 0.170.0, the local app-server can steer a busy hosted thread or start an idle one. Other hosts, including an embedded TUI or a desktop app with a private app-server, consume messages from the durable queue on their next idle turn. Peer input identifies the sender and ends with the tool call for replying. If a dedicated peer turn produces only a final answer, amesh sends that answer back to the sender.
+
+## Connect Antigravity CLI
+
+Add the MCP server to `~/.gemini/config/mcp_config.json`:
+
+```json
+{"mcpServers": {"amesh": {"command": "amesh", "args": ["mcp"]}}}
+```
+
+Add two hooks to `~/.gemini/config/hooks.json`:
+
+```json
+{
+  "amesh": {
+    "PreInvocation": [{"type": "command", "command": "amesh hook", "timeout": 15}],
+    "Stop": [{"type": "command", "command": "amesh hook", "timeout": 15}]
+  }
+}
+```
+
+agy 1.5.22 or later is needed, and the daemon needs `lsof`. A session joins the mesh at its first prompt, when the hook names its conversation. Subagents cannot use the tools and get no messages. Have agy start `amesh mcp` directly, not through a wrapper that stays running.
+
+An agy process takes part with one conversation at a time, the one whose turn ran last. When an editor keeps several threads in one `agy acp` process, a thread leaves the mesh while another one works.
+
+The daemon keeps a message until the receiving session's next hook takes it: `PreInvocation` adds it before the next model call, and `Stop` continues a turn that was about to end. To start a turn in an idle session, the daemon runs `agy agentapi send-message` with a fixed notice against the server inside that session's own process. It reads that server's port and token from agy's owner-only `daemon/cli_<port>.json` for each wake and never stores or logs the token. Google documents the hooks, but calls `agentapi` internal to the CLI. If that command stops working, the daemon logs `agy session not woken` and the message waits up to 25 hours for the session's next turn. The daemon also logs a message that expires. A session whose terminal has moved to another conversation is not woken.
+
+In a T3 Code thread, agy runs without your hooks, so amesh always uses `t3 thread send` and a busy thread gets the message as its next turn. The rules for idle threads and human turns are those of [T3 Code threads](#t3-code-threads). If the thread asks its user a question between amesh's check and the send, T3 Code takes the message as the answer.
+
+Only a prompt typed in the agy terminal or in T3 Code counts as a human turn, because another program writes the prompts of `agy acp` and `agy -p`. An editor that runs `agy acp` therefore does not reset the hop limit. Conversations in agy's shared server (`agy server`, `agy agentview` and the Remote Control daemon) are not supported.
 
 ## Point it at a hub
 
@@ -124,7 +153,7 @@ Directory lists use a colon separator. Paths accept an absolute path or a leadin
 | `amesh` or `amesh daemon` | Run the per-machine daemon |
 | `amesh mcp` | Pipe stdio to the daemon for the mesh tools |
 | `amesh mcp --parent ID` | Pipe stdio for a lane child of session `ID` |
-| `amesh hook` | Forward hook input on stdin |
+| `amesh hook` | Forward Claude Code or agy hook input on stdin |
 | `amesh status` | Print daemon status as JSON |
 | `amesh enroll` | Create the machine key and print the hub enrollment command |
 | `amesh -version` | Print the release version, or `development` in local builds |

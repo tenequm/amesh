@@ -139,11 +139,14 @@ func (b *Backend) reachablePeers(ctx context.Context, caller registry.Key, machi
 		if s.Codex {
 			kind = contract.KindCodex
 		}
+		if s.Agy {
+			kind = contract.KindAgy
+		}
 		locals[m.address] = contract.Peer{Address: m.address, Kind: kind, Machine: &host, Project: &project, Status: status(s)}
 	}
 	peers := make([]contract.Peer, 0, len(cached)+len(locals))
 	for _, p := range cached {
-		if (p.Kind == contract.KindSession || p.Kind == contract.KindCodex) && value(p.Machine) == machine {
+		if p.Kind != contract.KindAgent && value(p.Machine) == machine {
 			if local, ok := locals[p.Address]; ok {
 				local.LastSeen = p.LastSeen
 				peers = append(peers, local)
@@ -245,10 +248,10 @@ func (b *Backend) localTarget(to string) (member, bool) {
 
 func (b *Backend) liveSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	s, available, err := b.targetSession(ctx, key)
-	return s, available && !idleT3(s), err
+	return s, available && !viaT3(s), err
 }
 
-func idleT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
+func viaT3(s registry.Session) bool { return s.T3ThreadID != "" && s.SocketPath == "" }
 
 func (b *Backend) targetSession(ctx context.Context, key string) (registry.Session, bool, error) {
 	m, ok := b.member(key)
@@ -292,19 +295,19 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 	}
 	id := uuid.NewString()
 	from := envelope.Address(s.SocketPath)
-	if s.Codex {
+	if s.Threaded() {
 		from, err = b.nativeThreadAddress(s)
 	}
 	d := relay.Delivery{ID: id, Inbox: receiver.SocketPath, ReplyAddress: senderAddress, Message: envelope.Message{From: from, FromName: s.Name, FromMode: s.FromMode, Body: message}}
-	if s.Codex || receiver.Codex {
+	if s.Threaded() || receiver.Threaded() {
 		d.ReplyTo = id
-		b.linkReply(d, receiver.MeshKey(), s.MeshKey(), ctx.Value(fallbackReply{}) == nil)
+		b.linkReply(d, receiver.MeshKey(), s.MeshKey(), receiver.Codex && ctx.Value(fallbackReply{}) == nil)
 	}
 	queued := false
 	switch {
 	case err != nil:
 		slog.Warn("message delivery failed", "to", target.address, "error", err)
-	case receiver.Codex || idleT3(receiver):
+	case receiver.Threaded() || viaT3(receiver):
 		queued, err = b.writeThread(ctx, receiver, d)
 	default:
 		if err = b.relays.Write(ctx, d); err != nil {
@@ -323,10 +326,12 @@ func (b *Backend) sendLocal(ctx context.Context, s registry.Session, target memb
 			b.localHops[pair]--
 		}
 		b.mu.Unlock()
-		if idleT3(receiver) {
+		if viaT3(receiver) {
 			return refused("Could not queue a turn for "+target.address+": "+err.Error(), nil), nil
 		}
 		return refused("The message could not be written to "+target.address+".", nil), nil
+	case queued && receiver.Agy && !viaT3(receiver):
+		note = "Queued for " + target.address + ". It arrives with the next model call of that session."
 	case queued:
 		note = "Queued for the next idle turn of " + target.address + "."
 	}

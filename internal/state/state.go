@@ -47,6 +47,22 @@ type T3Session struct {
 	Entrypoint string `json:"entrypoint,omitempty"`
 	ClaudeCode string `json:"claudeCode,omitempty"`
 	StartedAt  int64  `json:"startedAt,omitempty"`
+	Agy        bool   `json:"agy,omitempty"`
+}
+
+// AgyMember is an agy conversation outside T3 Code.
+type AgyMember struct {
+	ID      string `json:"id"`
+	DataDir string `json:"dataDir"`
+	CWD     string `json:"cwd"`
+}
+
+// Held is a message that waits for a hook of its receiving session.
+type Held struct {
+	ID      string `json:"id"`
+	Text    string `json:"text"`
+	At      int64  `json:"at"`
+	Expires int64  `json:"expires"`
 }
 
 type T3Member struct {
@@ -58,6 +74,7 @@ type T3Member struct {
 
 type Member struct {
 	T3           T3Member     `json:"t3,omitzero"`
+	Agy          AgyMember    `json:"agy,omitzero"`
 	ThreadID     string       `json:"threadId,omitempty"`
 	Registration Registration `json:"registration,omitzero"`
 	ConfigDir    string       `json:"configDir,omitempty"`
@@ -81,12 +98,14 @@ type snapshot struct {
 	Log     string            `json:"log"`
 	IDs     map[string]Entry  `json:"ids"`
 	Members map[string]Member `json:"members"`
+	Held    map[string][]Held `json:"held,omitempty"`
 }
 
 // Older daemons recompute every key in members from a process or Codex identity.
 type diskSnapshot struct {
 	snapshot
-	T3Members map[string]Member `json:"t3Members,omitempty"`
+	T3Members  map[string]Member `json:"t3Members,omitempty"`
+	AgyMembers map[string]Member `json:"agyMembers,omitempty"`
 }
 
 type Store struct {
@@ -191,6 +210,12 @@ func readSnapshot(raw []byte) (snapshot, error) {
 	for key, member := range disk.T3Members {
 		if _, exists := data.Members[key]; exists || member.T3.ID == "" {
 			return data, errors.New("invalid persisted T3 member")
+		}
+		data.Members[key] = member
+	}
+	for key, member := range disk.AgyMembers {
+		if _, exists := data.Members[key]; exists || member.Agy.ID == "" {
+			return data, errors.New("invalid persisted agy member")
 		}
 		data.Members[key] = member
 	}
@@ -430,23 +455,121 @@ func (s *Store) Members() ([]Member, error) {
 	return out, nil
 }
 
+const maxHeld = 64
+
+// Hold stores a message for a session until DropHeld or its expiry. A message that is already held stays once.
+func (s *Store) Hold(key string, m Held) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return err
+	}
+	list := s.data.Held[key]
+	if slices.ContainsFunc(list, func(h Held) bool { return h.ID == m.ID }) {
+		return nil
+	}
+	if len(list) >= maxHeld {
+		return errors.New("too many messages are waiting for the session")
+	}
+	return s.persist(s.withHeld(key, append(slices.Clone(list), m)))
+}
+
+func (s *Store) withHeld(key string, list []Held) snapshot {
+	next := s.data
+	next.Held = make(map[string][]Held, len(s.data.Held)+1)
+	maps.Copy(next.Held, s.data.Held)
+	next.Held[key] = list
+	if len(list) == 0 {
+		delete(next.Held, key)
+	}
+	return next
+}
+
+func (s *Store) Held(key string) []Held {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UnixNano()
+	return slices.DeleteFunc(slices.Clone(s.data.Held[key]), func(h Held) bool { return h.Expires <= now })
+}
+
+// removeHeld keeps the removal in memory when it cannot be saved. Otherwise a full disk would deliver a message,
+// and wake its session, again and again.
+func (s *Store) removeHeld(next snapshot) error {
+	err := s.persist(next)
+	s.data.Held = next.Held
+	return err
+}
+
+// DropHeld reports whether any of the messages was still held.
+func (s *Store) DropHeld(key string, ids ...string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return false, err
+	}
+	list := s.data.Held[key]
+	rest := slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return slices.Contains(ids, h.ID) })
+	if len(rest) == len(list) {
+		return false, nil
+	}
+	return true, s.removeHeld(s.withHeld(key, rest))
+}
+
+// ExpireHeld removes and returns the IDs of messages that waited too long.
+func (s *Store) ExpireHeld() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var ids []string
+	next := s.data
+	next.Held = make(map[string][]Held, len(s.data.Held))
+	now := time.Now().UnixNano()
+	for key, list := range s.data.Held {
+		var live []Held
+		for _, h := range list {
+			if h.Expires <= now {
+				ids = append(ids, h.ID)
+			} else {
+				live = append(live, h)
+			}
+		}
+		if len(live) > 0 {
+			next.Held[key] = live
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return ids, s.removeHeld(next)
+}
+
+// HeldSince returns when the oldest message of each session arrived.
+func (s *Store) HeldSince() map[string]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]time.Time, len(s.data.Held))
+	for key, list := range s.data.Held {
+		out[key] = time.Unix(0, list[0].At)
+	}
+	return out
+}
+
 func (s *Store) persist(next snapshot) error {
 	const pending = "delivered.pending"
 	f, err := s.root.OpenFile(pending, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
-	disk := diskSnapshot{snapshot: next}
+	disk := diskSnapshot{snapshot: next, T3Members: make(map[string]Member), AgyMembers: make(map[string]Member)}
+	disk.Members = make(map[string]Member, len(next.Members))
 	for key, member := range next.Members {
-		if member.T3.ID == "" {
-			continue
+		switch {
+		case member.T3.ID != "":
+			disk.T3Members[key] = member
+		case member.Agy.ID != "":
+			disk.AgyMembers[key] = member
+		default:
+			disk.Members[key] = member
 		}
-		if disk.T3Members == nil {
-			disk.T3Members = make(map[string]Member)
-			disk.Members = maps.Clone(next.Members)
-		}
-		disk.T3Members[key] = member
-		delete(disk.Members, key)
 	}
 	err = json.NewEncoder(f).Encode(disk)
 	if err == nil {

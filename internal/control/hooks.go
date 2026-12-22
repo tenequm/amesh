@@ -1,8 +1,11 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -26,22 +29,136 @@ type hookInput struct {
 	Prompt    *string `json:"prompt"`
 }
 
+const maxHookInput = 8 << 20
+
+// agy ignores a continuation after 10 in a row by default, and the message in it would be lost. A held one wakes the session later.
+const maxAgyContinuations = 8
+
 const denySubagent = `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"peer messaging is for the main session only, not subagents"}}`
 
 func (d *daemon) hook(w http.ResponseWriter, r *http.Request) {
 	pid, _ := r.Context().Value(peerPID{}).(int)
 	session, err := d.registry.Resolve(r.Context(), pid)
 	if err != nil {
-		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code session.")
+		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code or agy session.")
+		return
+	}
+	if session.Agy {
+		d.agyHook(w, r, session)
 		return
 	}
 	d.applyHook(w, r, session)
 }
 
+type agyHookInput struct {
+	Event        string `json:"hookEventName"`
+	Conversation string `json:"conversationId"`
+	Root         string `json:"rootConversationId"`
+	Artifacts    string `json:"artifactDirectoryPath"`
+	CWD          string `json:"cwd"`
+	Termination  string `json:"terminationReason"`
+	Execution    int    `json:"executionNum"`
+}
+
+type (
+	agySystemMessage struct {
+		SystemMessage struct {
+			SystemMessage string `json:"systemMessage"`
+		} `json:"systemMessage"`
+	}
+	agyInjection struct {
+		InjectSteps []agySystemMessage `json:"injectSteps"`
+	}
+	agyContinue struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+)
+
+// agyHook delivers the messages that wait for the conversation, before a model call or instead of ending the turn.
+func (d *daemon) agyHook(w http.ResponseWriter, r *http.Request, s registry.Session) {
+	var h agyHookInput
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHookInput))
+	if err != nil || json.Unmarshal(b, &h) != nil || h.Event != "PreInvocation" && h.Event != "Stop" {
+		reject(w, 400, contract.LocalErrorErrorBadRequest, "Invalid agy hook input.")
+		return
+	}
+	stop := h.Event == "Stop"
+	// A turn the user interrupted, or one that failed, must not be continued.
+	ended := stop && (h.Termination != "NO_TOOL_CALL" || h.Execution >= maxAgyContinuations)
+	status := contract.PeerStatusBusy
+	if ended {
+		status = contract.PeerStatusIdle
+	}
+	c := registry.AgyConversation{ID: h.Conversation, Root: h.Root, Artifacts: h.Artifacts, CWD: h.CWD}
+	pid := s.PID
+	s, err = d.registry.AgyHook(s.Key, c, status)
+	if err != nil || d.meshExcluded(s) {
+		if err != nil && !errors.Is(err, registry.ErrAgySubagent) {
+			slog.Warn("agy hook ignored", "pid", pid, "error", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	d.mu.Lock()
+	var binds []func(context.Context, registry.Session) error
+	for reg := range d.pipes {
+		if reg.bindAgy != nil && reg.key == s.Key {
+			binds = append(binds, reg.bindAgy)
+		}
+	}
+	d.mu.Unlock()
+	for _, bind := range binds {
+		if err = bind(r.Context(), s); err != nil {
+			slog.Warn("agy session not registered", "pid", s.PID, "error", err)
+		}
+	}
+	written := false
+	if !ended {
+		written, err = d.deliverAgy(w, s, stop)
+	}
+	if stop && !ended && !written && err == nil {
+		// A message stored before this is found now, and one stored after it finds an idle session and wakes it.
+		d.registry.SetAgyStatus(s.Key, s.SessionID, contract.PeerStatusIdle)
+		if written, err = d.deliverAgy(w, s, stop); written && err == nil {
+			d.registry.SetAgyStatus(s.Key, s.SessionID, contract.PeerStatusBusy)
+		}
+	}
+	if err != nil {
+		slog.Warn("waiting agy messages not delivered", "pid", s.PID, "error", err)
+		if stop {
+			d.registry.SetAgyStatus(s.Key, s.SessionID, contract.PeerStatusIdle)
+		}
+	}
+	if !written {
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// deliverAgy reports whether it wrote a response, which an error can follow.
+func (d *daemon) deliverAgy(w http.ResponseWriter, s registry.Session, stop bool) (bool, error) {
+	written := false
+	err := d.mesh.DeliverHeld(s, func(texts []string) error {
+		written = true
+		var out any = agyContinue{Decision: "continue", Reason: strings.Join(texts, "\n\n")}
+		if !stop {
+			steps := make([]agySystemMessage, len(texts))
+			for i, text := range texts {
+				steps[i].SystemMessage.SystemMessage = text
+			}
+			out = agyInjection{InjectSteps: steps}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// Only a flush shows that the hook process is gone, for example after agy's timeout.
+		return errors.Join(json.NewEncoder(w).Encode(out), http.NewResponseController(w).Flush())
+	})
+	return written, err
+}
+
 func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Session) {
 	received := time.Now().Truncate(time.Millisecond)
 	var h hookInput
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxHookInput))
 	if err != nil || json.Unmarshal(b, &h) != nil || h.SessionID == nil {
 		reject(w, 400, contract.LocalErrorErrorBadRequest, "Invalid hook input.")
 		return
@@ -60,7 +177,7 @@ func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Se
 		if h.Agent == nil {
 			d.registry.RecordPermissionMode(s.Key, h.Mode)
 		}
-		if !humanPrompt(*h.Prompt) || d.meshExcluded(s) {
+		if !registry.HumanPrompt(*h.Prompt) || d.meshExcluded(s) {
 			break
 		}
 		member := d.mesh.IsMember(s.Key)
@@ -74,10 +191,6 @@ func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Se
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func humanPrompt(prompt string) bool {
-	return !strings.HasPrefix(prompt, "<cross-session-message") && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
 }
 
 func (d *daemon) relayTarget(raw json.RawMessage) bool {
