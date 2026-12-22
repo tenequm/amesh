@@ -48,6 +48,7 @@ func HumanPrompt(prompt string) bool {
 }
 
 type Session struct {
+	LaunchSession   string
 	T3ThreadID      string
 	Codex, Agy      bool
 	AgyExe, AgyData string
@@ -59,6 +60,9 @@ type Session struct {
 }
 
 func (s Session) MeshKey() string {
+	if s.LaunchSession != "" {
+		return threadKey("bg\x00" + s.LaunchSession)
+	}
 	if s.T3ThreadID != "" {
 		return threadKey("t3\x00" + s.T3ThreadID)
 	}

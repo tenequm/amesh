@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,21 +25,22 @@ import (
 )
 
 type Client struct {
-	cfg      config.Config
-	http     *http.Client
-	key      func() (identity, error)
-	mu       sync.Mutex
-	helloMu  sync.RWMutex
-	started  bool
-	hello    contract.HelloRequest
-	current  contract.HelloResponse
-	offset   time.Duration
-	halt     error
-	stopped  chan struct{}
-	queueMu  sync.Mutex
-	draining chan struct{}
-	wake     chan struct{}
-	waiters  map[string][]chan SendOutcome
+	SpawnOffer func() *contract.SpawnOffer
+	cfg        config.Config
+	http       *http.Client
+	key        func() (identity, error)
+	mu         sync.Mutex
+	helloMu    sync.RWMutex
+	started    bool
+	hello      contract.HelloRequest
+	current    contract.HelloResponse
+	offset     time.Duration
+	halt       error
+	stopped    chan struct{}
+	queueMu    sync.Mutex
+	draining   chan struct{}
+	wake       chan struct{}
+	waiters    map[string][]chan SendOutcome
 	progress
 	streamConnected bool
 	statusSince     time.Time
@@ -251,6 +253,13 @@ func (c *Client) confirmOwner(ctx context.Context, revision uint64) error {
 var logID = regexp.MustCompile(`^lg_[A-Za-z0-9_-]{8,64}$`)
 
 func (c *Client) helloLocked(ctx context.Context, req contract.HelloRequest) (contract.HelloResponse, error) {
+	if c.SpawnOffer != nil {
+		req.Spawn = c.SpawnOffer()
+		req.Capabilities = slices.DeleteFunc(slices.Clone(req.Capabilities), func(v string) bool { return v == "spawn" })
+		if req.Spawn != nil {
+			req.Capabilities = append(req.Capabilities, "spawn")
+		}
+	}
 	if err := c.loadCursor(); err != nil {
 		return contract.HelloResponse{}, c.stop(err)
 	}
@@ -466,4 +475,18 @@ func (c *Client) Status(s *contract.DaemonStatus) error {
 		s.Outbox.OldestAt = &q[0].At
 	}
 	return nil
+}
+
+func (c *Client) Spawn(ctx context.Context, req contract.SpawnRequest) (contract.AgentResponse, error) {
+	return retryWrite(ctx, c, "", false, func(epoch int64) (contract.AgentResponse, error) {
+		req.Epoch = epoch
+		return rpc[contract.AgentResponse](ctx, c, http.MethodPost, "/spawns", req)
+	})
+}
+
+func (c *Client) Stop(ctx context.Context, req contract.StopRequest) (contract.AgentResponse, error) {
+	return retryWrite(ctx, c, "", false, func(epoch int64) (contract.AgentResponse, error) {
+		req.Epoch = epoch
+		return rpc[contract.AgentResponse](ctx, c, http.MethodPost, "/stops", req)
+	})
 }

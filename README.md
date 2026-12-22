@@ -41,7 +41,7 @@ In that config directory's `settings.json`:
 ```json
 {
   "crossSessionInbound": "accept",
-  "permissions": { "allow": ["mcp__amesh__*"] },
+  "permissions": { "allow": ["mcp__amesh__list_peers", "mcp__amesh__send_message"] },
   "hooks": {
     "PreToolUse": [
       { "matcher": "mcp__amesh__.*", "hooks": [{ "type": "command", "command": "amesh hook" }] }
@@ -128,6 +128,14 @@ Without a hub URL, registered sessions can list and message peers on the same ma
 
 Keep the hub on a private network. Every request is signed with the machine key (the `Amesh-Sig` scheme in the contract).
 
+## Launching Claude Code agents
+
+Launching is off by default. Set `AMESH_SPAWN_ROOTS=~/work` on the daemon to offer trusted project folders directly under `~/work`. Only enable this for a mesh whose members you trust. Any member can start work with the tools available to your first Claude Code seat. That seat needs the amesh MCP server and `amesh` on its `PATH`. Allow individual messaging tools instead of auto-approving every `mcp__amesh__*` call if you want to review launches.
+
+Use `list_peers(projects=true)` to see machines and projects, then `spawn_agent(project="webapp", name="review", brief="Review the tests")`. The optional `machine` defaults to this machine, which works without a hub. The optional `model` overrides the seat default. The agent runs in auto mode and denies requests that need a prompt. Your brief arrives as a peer message. Each turn's final answer goes to the launcher, even when someone else sent the message.
+
+Use `send_message` to continue. Idle agents stay listed with `spawned_by` and wake on a message, even at the running limit. Use `stop_agent(address="review@webapp:laptop")` to close one. The conversation stays on disk. If Claude Code refuses to remove the worktree, the result includes its path in `kept`.
+
 ## Configuration
 
 Flags override environment variables. Global flags go before the subcommand. `daemon`, `hook`, `status` and `enroll` also accept flags after the subcommand. Everything after `mcp` is passed through verbatim. Pipe commands use only the socket configuration.
@@ -138,6 +146,9 @@ Flags override environment variables. Global flags go before the subcommand. `da
 | `-socket-path` | `AMESH_SOCKET_PATH` | `amesh.sock` in the state directory |
 | `-claude-config-dirs` | `AMESH_CLAUDE_CONFIG_DIRS` | `~/.claude` |
 | `-codex-homes` | `AMESH_CODEX_HOMES` | `CODEX_HOME` if absolute, otherwise `~/.codex` |
+| `-spawn-roots` | `AMESH_SPAWN_ROOTS` | Empty (off), colon-separated roots |
+| `-spawn-max` | `AMESH_SPAWN_MAX` | `5` running agents |
+| `-claude-bin` | `AMESH_CLAUDE_BIN` | `claude`, looked up in `PATH` |
 | `-t3-bin` | `AMESH_T3_BIN` | `t3`, looked up in `PATH` |
 | `-codex-bin` | `AMESH_CODEX_BIN` | `codex`, looked up in `PATH` |
 | `-exclude` | `AMESH_EXCLUDE` | No exclusion roots |

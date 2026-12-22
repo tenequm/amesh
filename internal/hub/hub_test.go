@@ -747,3 +747,36 @@ func TestForbiddenNetworkReleasesConnection(t *testing.T) {
 		})
 	}
 }
+
+func TestSpawnIDConflict(t *testing.T) {
+	id := example[contract.SpawnRequest](t, "spawnRequest")
+	srv := hubtest.New(t, map[string]http.HandlerFunc{
+		"POST /peer/hello": hubtest.Reply(t, "helloResponse"),
+		"POST /peer/spawns": func(w http.ResponseWriter, r *http.Request) {
+			var req contract.SpawnRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID != id.ID {
+				t.Error("wrong request identity")
+			}
+			if req.Brief != id.Brief {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = io.WriteString(w, `{"error":"id_conflict","message":"different brief"}`)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(contract.AgentResponse{Result: contract.AgentResult{ID: req.ID, State: "pending"}})
+		},
+	})
+	c := enrolled(t, srv.URL)
+	if _, err := c.Hello(t.Context(), contract.HelloRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if resp, err := c.Spawn(t.Context(), id); err != nil || resp.Result.ID != id.ID {
+			t.Fatal("replay", err)
+		}
+	}
+	other := id
+	other.Brief = "another task"
+	if _, err := c.Spawn(t.Context(), other); !hasCode(err, http.StatusConflict, contract.ErrorCodeIDConflict) {
+		t.Fatal("wrong conflict", err)
+	}
+}

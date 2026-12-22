@@ -508,6 +508,9 @@ func (b humanBackend) IsMember(key registry.Key) bool {
 	return b.member == key && !time.Now().Before(b.memberSince)
 }
 
+func (humanBackend) AgentStop(context.Context, registry.Session, string, bool, bool) error {
+	return nil
+}
 func (humanBackend) SessionKey(s registry.Session) string { return s.MeshKey() }
 
 func (humanBackend) OwnsRelay(addr string) bool { return addr == "uds:/tmp/amesh-identity-relay.sock" }
@@ -1002,6 +1005,49 @@ func TestHumanOriginTrustsUnattributedT3CodePrompts(t *testing.T) {
 	} {
 		if got := humanOrigin(origin{Kind: c.kind}, registry.Session{Entrypoint: c.entrypoint}, c.prompt); got != c.want {
 			t.Errorf("humanOrigin(%q, %q, %q) = %v, want %v", c.kind, c.entrypoint, c.prompt, got, c.want)
+		}
+	}
+}
+
+func TestTurnEndHookRetriesOnlyClaude(t *testing.T) {
+	socket := filepath.Join(t.TempDir(), "missing")
+	for _, name := range []string{"Stop", "StopFailure", "PreToolUse"} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			Hook(t.Context(), socket, strings.NewReader(fmt.Sprintf(`{"hook_event_name":%q}`, name)), io.Discard)
+			want := 30 * time.Second
+			if name == "PreToolUse" {
+				want = 0
+			}
+			if elapsed := time.Since(start); elapsed != want {
+				t.Fatalf("%s retry took %v", name, elapsed)
+			}
+		})
+	}
+}
+
+type turnRecorder struct {
+	humanBackend
+	session        registry.Session
+	answer         string
+	tasks, failure bool
+}
+
+func (m *turnRecorder) AgentStop(_ context.Context, s registry.Session, text string, tasks, failure bool) error {
+	m.session, m.answer, m.tasks, m.failure = s, text, tasks, failure
+	return nil
+}
+
+func TestAgentHookInputs(t *testing.T) {
+	for _, name := range []string{"hookStop", "hookStopBackground", "hookStopFailure"} {
+		rec := new(turnRecorder)
+		d := daemon{registry: registry.New([]string{t.TempDir()}), mesh: rec}
+		s := registry.Session{PID: 123, ProcStart: "start", SessionID: "resolved"}
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/amesh/hooks", bytes.NewReader(hubtest.Example(t, name)))
+		w := httptest.NewRecorder()
+		d.applyHook(w, req, s)
+		if w.Code != http.StatusNoContent || rec.session.SessionID != "resolved" || rec.answer == "" || rec.tasks != (name == "hookStopBackground") || rec.failure != (name == "hookStopFailure") {
+			t.Fatal(name, w.Code)
 		}
 	}
 }

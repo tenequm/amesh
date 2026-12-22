@@ -1,6 +1,7 @@
 package control
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +17,13 @@ import (
 )
 
 type hookInput struct {
-	Mode       string `json:"permission_mode"`
-	Transcript string `json:"transcript_path"`
-	PromptID   string `json:"prompt_id"`
+	Answer     string            `json:"last_assistant_message"`
+	Tasks      []json.RawMessage `json:"background_tasks"`
+	Failure    string            `json:"error"`
+	Details    string            `json:"error_details"`
+	Mode       string            `json:"permission_mode"`
+	Transcript string            `json:"transcript_path"`
+	PromptID   string            `json:"prompt_id"`
 	Input      struct {
 		To json.RawMessage `json:"to"`
 	} `json:"tool_input"`
@@ -164,6 +169,22 @@ func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Se
 		return
 	}
 	switch {
+	case h.Event == "Stop" || h.Event == "StopFailure" && h.Failure != "":
+		if h.Agent == nil && !d.meshExcluded(s) {
+			d.registry.RecordPermissionMode(s.Key, h.Mode)
+			if h.Mode == "bypassPermissions" {
+				s.FromMode = "bypass"
+			} else {
+				s.FromMode = "prompting"
+			}
+			if h.Event == "StopFailure" {
+				h.Answer = cmp.Or(h.Details, h.Failure, "turn failed")
+			}
+			if err = d.mesh.AgentStop(r.Context(), s, h.Answer, len(h.Tasks) > 0, h.Event == "StopFailure"); err != nil {
+				http.Error(w, "cannot queue answer", http.StatusServiceUnavailable)
+				return
+			}
+		}
 	case h.Event == "PreToolUse" && h.Tool != nil:
 		if h.Agent == nil {
 			d.registry.RecordPermissionMode(s.Key, h.Mode)

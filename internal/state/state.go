@@ -94,11 +94,12 @@ type Entry struct {
 }
 
 type snapshot struct {
-	Version int               `json:"version"`
-	Log     string            `json:"log"`
-	IDs     map[string]Entry  `json:"ids"`
-	Members map[string]Member `json:"members"`
-	Held    map[string][]Held `json:"held,omitempty"`
+	Agents  map[string]json.RawMessage `json:"agents,omitempty"`
+	Version int                        `json:"version"`
+	Log     string                     `json:"log"`
+	IDs     map[string]Entry           `json:"ids"`
+	Members map[string]Member          `json:"members"`
+	Held    map[string][]Held          `json:"held,omitempty"`
 }
 
 // Older daemons recompute every key in members from a process or Codex identity.
@@ -410,6 +411,35 @@ func (s *Store) ForgetWrite(log, id string) error {
 }
 
 func (m Member) valid() bool { return m.Key != "" && m.PID > 0 && m.ProcStart != "" }
+
+func (s *Store) Agents() map[string]json.RawMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.data.Agents)
+}
+
+func (s *Store) PutAgent(id string, record any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return err
+	}
+	next := s.data
+	next.Agents = maps.Clone(next.Agents)
+	if next.Agents == nil {
+		next.Agents = map[string]json.RawMessage{}
+	}
+	if record == nil {
+		delete(next.Agents, id)
+	} else {
+		raw, err := json.Marshal(record)
+		if err != nil {
+			return err
+		}
+		next.Agents[id] = raw
+	}
+	return s.persist(next)
+}
 
 func (s *Store) PutMember(m Member) error {
 	s.mu.Lock()

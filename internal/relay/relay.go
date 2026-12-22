@@ -30,6 +30,7 @@ type (
 		// ReplyAddress and ReplyTo fill the reply line: the sender's mesh address and, for a hub delivery, its endpoint.
 		ReplyAddress   string
 		ReplyTo        string
+		FromLauncher   bool
 		ToLaneChild    bool
 		Message        envelope.Message
 		NotifyWhenIdle bool

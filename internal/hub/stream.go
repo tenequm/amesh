@@ -89,7 +89,7 @@ func (c *Client) event(ctx context.Context, item contract.EventStreamItem, handl
 			return handle(ctx, item)
 		}
 		logEvent = true
-	case "message", "delivery", "limit", "idle":
+	case "message", "delivery", "limit", "idle", "spawn", "stop", "agent":
 		if item.ID == nil {
 			return errors.New("missing peer event id")
 		}

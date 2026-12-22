@@ -31,7 +31,27 @@ func Hook(ctx context.Context, socket string, in io.Reader, out io.Writer) {
 	if err != nil {
 		return
 	}
+	var hook struct {
+		Event string `json:"hook_event_name"`
+	}
+	retry := json.Unmarshal(input, &hook) == nil && (hook.Event == "Stop" || hook.Event == "StopFailure")
+	if retry {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	resp, err := localRequest(ctx, socket, http.MethodPost, "/amesh/hooks", bytes.NewReader(input))
+	for retry && (err != nil || resp.StatusCode >= 500 || resp.StatusCode == http.StatusForbidden) {
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+		resp, err = localRequest(ctx, socket, http.MethodPost, "/amesh/hooks", bytes.NewReader(input))
+	}
 	if err == nil {
 		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {

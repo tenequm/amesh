@@ -63,8 +63,8 @@ func (b *Backend) native(ctx context.Context, log, id string, e relay.Event) err
 }
 
 type notice struct {
-	seq                                                             int64
-	session, source, kind, cause, endpoint, peer, detail, name, log string
+	seq                                                                        int64
+	session, source, kind, cause, endpoint, peer, detail, name, log, messageID string
 }
 
 func noticeEvent(item contract.EventStreamItem) (notice, error) {
@@ -75,7 +75,7 @@ func noticeEvent(item contract.EventStreamItem) (notice, error) {
 		if err := json.Unmarshal([]byte(item.Data), &e); err != nil {
 			return n, err
 		}
-		n = notice{seq: e.Seq, session: e.Session, endpoint: e.To.Endpoint, peer: e.To.Address, detail: e.Message}
+		n = notice{messageID: e.ID, seq: e.Seq, session: e.Session, endpoint: e.To.Endpoint, peer: e.To.Address, detail: e.Message}
 		switch e.State {
 		case contract.DeliveryStateRefused, contract.DeliveryStateDenied, contract.DeliveryStateExpired, contract.DeliveryStateDropped:
 			n.cause = string(e.State)
@@ -85,7 +85,7 @@ func noticeEvent(item contract.EventStreamItem) (notice, error) {
 		if err := json.Unmarshal([]byte(item.Data), &e); err != nil {
 			return n, err
 		}
-		n = notice{seq: e.Seq, session: e.Session, endpoint: e.Endpoint.ID, peer: e.Endpoint.Peer, detail: e.Message, cause: "limit"}
+		n = notice{messageID: e.Stopped.ID, seq: e.Seq, session: e.Session, endpoint: e.Endpoint.ID, peer: e.Endpoint.Peer, detail: e.Message, cause: "limit"}
 	case "idle":
 		var e contract.IdleEvent
 		if err := json.Unmarshal([]byte(item.Data), &e); err != nil {
@@ -99,6 +99,12 @@ func noticeEvent(item contract.EventStreamItem) (notice, error) {
 }
 
 func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, n notice) error {
+	if a, ok := b.agent(n.session); ok {
+		if _, answer := a.Answers[n.messageID]; answer || a.State == "idle" || a.State == "closing" || !a.active() {
+			slog.Info("agent notice suppressed", "session", n.session, "kind", n.kind)
+			return nil
+		}
+	}
 	if n.cause == "" {
 		return nil
 	}
@@ -144,7 +150,7 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		}
 		b.endpointMu.Unlock()
 	}
-	if n.endpoint != "" || n.kind != "outbox" {
+	if n.endpoint != "" || n.kind != "outbox" && n.kind != "agent" {
 		ep, exists := b.endpoint(n.endpoint)
 		if !exists && n.kind == "outbox" {
 			path, e := relay.Path(b.socketDir, "amesh-relay\n"+conn.Machine.ID, n.endpoint)
@@ -160,6 +166,10 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		msg.FromName = ep.ref.Name
 	}
 	d := relay.Delivery{Inbox: s.SocketPath, Session: n.session, Log: conn.Log, Message: msg, AcceptWindow: time.Duration(conn.Settings.AcceptWindowMs) * time.Millisecond}
+	if n.kind == "agent" && conn.Log == "local" {
+		d.Log = ""
+		d.Session = ""
+	}
 	if s.Threaded() || viaT3(s) {
 		err = b.relays.DeliverNotice(ctx, d, source, n.cause, n.peer, n.detail, func(ctx context.Context, d relay.Delivery) error { _, e := b.writeThread(ctx, s, d); return e })
 		if err != nil && (viaT3(s) || s.Agy) && ctx.Err() == nil {
@@ -169,11 +179,25 @@ func (b *Backend) writeNotice(ctx context.Context, conn contract.HelloResponse, 
 		}
 		return err
 	}
+	if s.LaunchSession != "" {
+		if s.SocketPath == "" {
+			return nil
+		}
+		a, _ := b.agent(n.session)
+		if err = b.update(a.ID, func(v *launch) { v.Notice = !v.Turn }); err != nil {
+			return err
+		}
+	}
 	return b.relays.WriteNotice(ctx, d, source, n.cause, n.peer, n.detail)
 }
 
 func (b *Backend) outboxNotice(ctx context.Context, conn contract.HelloResponse, out hub.SendOutcome) error {
 	req, err := out.Request, out.Err
+	if a, ok := b.agent(req.From.Session); ok {
+		if _, answer := a.Answers[req.ID]; answer {
+			return nil
+		}
+	}
 	if req.To.Endpoint != nil {
 		if h, ok := errors.AsType[*hub.HTTPError](err); ok && h.Status == 409 && h.Body.Error == contract.ErrorCodeHopLimit {
 			return nil
