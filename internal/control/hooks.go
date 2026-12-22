@@ -1,8 +1,11 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -35,7 +38,97 @@ func (d *daemon) hook(w http.ResponseWriter, r *http.Request) {
 		reject(w, 403, contract.LocalErrorErrorNotInSession, "This only works inside a Claude Code session.")
 		return
 	}
+	if session.Agy {
+		d.agyHook(w, r, session)
+		return
+	}
 	d.applyHook(w, r, session)
+}
+
+type agyHookInput struct {
+	Event        string `json:"hookEventName"`
+	Conversation string `json:"conversationId"`
+	Root         string `json:"rootConversationId"`
+	Artifacts    string `json:"artifactDirectoryPath"`
+	CWD          string `json:"cwd"`
+	Termination  string `json:"terminationReason"`
+}
+
+type (
+	agySystemMessage struct {
+		SystemMessage struct {
+			SystemMessage string `json:"systemMessage"`
+		} `json:"systemMessage"`
+	}
+	agyInjection struct {
+		InjectSteps []agySystemMessage `json:"injectSteps"`
+	}
+	agyContinue struct {
+		Decision string `json:"decision"`
+		Reason   string `json:"reason"`
+	}
+)
+
+// agyHook delivers the messages that wait for the conversation, before a model call or instead of ending the turn.
+func (d *daemon) agyHook(w http.ResponseWriter, r *http.Request, s registry.Session) {
+	var h agyHookInput
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8<<20))
+	if err != nil || json.Unmarshal(b, &h) != nil || h.Event != "PreInvocation" && h.Event != "Stop" {
+		reject(w, 400, contract.LocalErrorErrorBadRequest, "Invalid agy hook input.")
+		return
+	}
+	status := "busy"
+	if h.Event == "Stop" {
+		status = "idle"
+	}
+	c := registry.AgyConversation{ID: h.Conversation, Root: h.Root, Artifacts: h.Artifacts, CWD: h.CWD}
+	s, err = d.registry.AgyHook(r.Context(), s.Key, c, status)
+	if err != nil || d.meshExcluded(s) {
+		if err != nil && !errors.Is(err, registry.ErrAgySubagent) {
+			slog.Warn("agy hook ignored", "pid", s.PID, "error", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	d.mu.Lock()
+	var binds []func(context.Context, registry.Session) error
+	for reg := range d.pipes {
+		if reg.bindAgy != nil && reg.key == s.Key {
+			binds = append(binds, reg.bindAgy)
+		}
+	}
+	d.mu.Unlock()
+	for _, bind := range binds {
+		if err = bind(r.Context(), s); err != nil {
+			slog.Warn("agy session not registered", "pid", s.PID, "error", err)
+		}
+	}
+	// A turn the user interrupted, or one that failed, must not be continued.
+	if h.Event == "Stop" && h.Termination != "NO_TOOL_CALL" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	texts, err := d.mesh.TakeHeld(s)
+	if err != nil {
+		slog.Warn("waiting agy messages not read", "pid", s.PID, "error", err)
+	}
+	if len(texts) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var out any
+	if h.Event == "Stop" {
+		_, _ = d.registry.AgyHook(r.Context(), s.Key, c, "busy")
+		out = agyContinue{Decision: "continue", Reason: strings.Join(texts, "\n\n")}
+	} else {
+		steps := make([]agySystemMessage, len(texts))
+		for i, text := range texts {
+			steps[i].SystemMessage.SystemMessage = text
+		}
+		out = agyInjection{InjectSteps: steps}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (d *daemon) applyHook(w http.ResponseWriter, r *http.Request, s registry.Session) {

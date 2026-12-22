@@ -1,11 +1,11 @@
 # amesh
 
-`amesh` lets Claude Code and Codex sessions message each other through a per-machine daemon and a stdio MCP server (`amesh mcp`).
+`amesh` lets Claude Code, Codex and Antigravity CLI (`agy`) sessions message each other through a per-machine daemon and a stdio MCP server (`amesh mcp`).
 
 It has two modes:
 
 - **Lane mode** works on one machine with no other setup. A session whose MCP server runs as `amesh mcp --parent <session id>` gets one tool, `send_to_parent`, and the session that launched it answers with a native `SendMessage`.
-- **Mesh mode** connects sessions to a hub, so they can find and message agents and Claude Code sessions on other machines with the `list_peers` and `send_message` tools. The hub is a [nanoclaw](https://github.com/tenequm/nanoclaw) host with its peer channel enabled ([docs/peer-channel.md](https://github.com/tenequm/nanoclaw/blob/main/docs/peer-channel.md)). The wire contract is [api/openapi.yaml](api/openapi.yaml).
+- **Mesh mode** connects sessions to a hub, so they can find and message agents and sessions on other machines with the `list_peers` and `send_message` tools. The hub is a [nanoclaw](https://github.com/tenequm/nanoclaw) host with its peer channel enabled ([docs/peer-channel.md](https://github.com/tenequm/nanoclaw/blob/main/docs/peer-channel.md)). The wire contract is [api/openapi.yaml](api/openapi.yaml).
 
 amesh runs on macOS and Linux. Claude Code peers need a version with native cross-session messaging.
 
@@ -79,6 +79,33 @@ Run the daemon with access to each Codex home, `lsof`, `sqlite3` and `codex`. A 
 
 On Codex 0.170.0, the local app-server can steer a busy hosted thread or start an idle one. Other hosts, including an embedded TUI or a desktop app with a private app-server, consume messages from the durable queue on their next idle turn. Peer input identifies the sender and ends with the tool call for replying. If a dedicated peer turn produces only a final answer, amesh sends that answer back to the sender.
 
+## Connect Antigravity CLI
+
+Add the MCP server to `~/.gemini/config/mcp_config.json`:
+
+```json
+{"mcpServers": {"amesh": {"command": "amesh", "args": ["mcp"]}}}
+```
+
+Add two hooks to `~/.gemini/config/hooks.json`:
+
+```json
+{
+  "amesh": {
+    "PreInvocation": [{"type": "command", "command": "amesh hook", "timeout": 10}],
+    "Stop": [{"type": "command", "command": "amesh hook", "timeout": 10}]
+  }
+}
+```
+
+agy 1.5.22 or later is needed, and the daemon needs `lsof`. A session joins the mesh at its first prompt, when the hook names its conversation. Subagents cannot use the tools and get no messages.
+
+The daemon keeps a message until the receiving session's next hook takes it: `PreInvocation` adds it before the next model call, and `Stop` continues a turn that was about to end. To start a turn in an idle session, the daemon runs `agy agentapi send-message` with a fixed notice against the server inside that session's own process. It reads that server's port and token from agy's owner-only `daemon/cli_<port>.json` for each wake and never stores or logs the token. Google documents the hooks, but calls `agentapi` internal to the CLI. If that command stops working, the daemon logs `agy session not woken` and the message waits up to 24 hours for the session's next turn.
+
+In a T3 Code thread, agy runs without your hooks, so amesh always uses `t3 thread send` and a busy thread gets the message as its next turn. The rules for idle threads and human turns are those of [T3 Code threads](#t3-code-threads).
+
+Only a prompt typed in the agy terminal or in T3 Code counts as a human turn, because another program writes the prompts of `agy acp` and `agy -p`. An editor that runs `agy acp` therefore does not reset the hop limit. Conversations in agy's shared server (`agy server`, `agy agentview` and the Remote Control daemon) are not supported.
+
 ## Point it at a hub
 
 Without a hub URL, registered sessions can list and message peers on the same machine. The default machine label is `local`. To reach peers on other machines:
@@ -124,7 +151,7 @@ Directory lists use a colon separator. Paths accept an absolute path or a leadin
 | `amesh` or `amesh daemon` | Run the per-machine daemon |
 | `amesh mcp` | Pipe stdio to the daemon for the mesh tools |
 | `amesh mcp --parent ID` | Pipe stdio for a lane child of session `ID` |
-| `amesh hook` | Forward hook input on stdin |
+| `amesh hook` | Forward Claude Code or agy hook input on stdin |
 | `amesh status` | Print daemon status as JSON |
 | `amesh enroll` | Create the machine key and print the hub enrollment command |
 | `amesh -version` | Print the release version, or `development` in local builds |

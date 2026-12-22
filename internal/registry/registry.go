@@ -34,8 +34,10 @@ func ValidT3ThreadID(id string) bool { return t3ThreadID.MatchString(id) }
 
 type Session struct {
 	T3ThreadID string
-	Codex      bool
-	HumanTurn  string
+	Codex, Agy bool
+	// AgyExe and AgyData are the executable and data directory of an agy session's own process.
+	AgyExe, AgyData string
+	HumanTurn       string
 	Key
 	SessionID, Name, Project, CWD, ConfigDir, SocketPath, Status, FromMode, Version string
 	NameSource, Entrypoint                                                          string
@@ -48,6 +50,9 @@ func (s Session) MeshKey() string {
 	}
 	if s.Codex {
 		return threadKey(s.SessionID)
+	}
+	if s.Agy {
+		return threadKey("agy\x00" + s.SessionID)
 	}
 	return s.Key.MeshKey()
 }
@@ -80,6 +85,9 @@ func (l Listing) Unavailable(s Session) bool {
 }
 
 type Registry struct {
+	agy              map[Key]*agyProcess
+	agyMu            sync.Mutex
+	command          func(int) (string, []string, error)
 	codex            map[int]*CodexPipe
 	pipeOrder        uint64
 	CodexStatus      func(home, thread string) string
@@ -98,7 +106,7 @@ func ProcessStart(pid int) (string, error) {
 }
 
 func New(configDirs []string, codexHomes ...string) *Registry {
-	return &Registry{codex: make(map[int]*CodexPipe), dirs: slices.Clone(configDirs), codexHomes: slices.Clone(codexHomes), lookup: process, modes: make(map[int]permissionClass)}
+	return &Registry{agy: make(map[Key]*agyProcess), command: command, codex: make(map[int]*CodexPipe), dirs: slices.Clone(configDirs), codexHomes: slices.Clone(codexHomes), lookup: process, modes: make(map[int]permissionClass)}
 }
 
 func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {
@@ -123,12 +131,15 @@ func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {
 		if !errors.Is(err, os.ErrNotExist) {
 			return Session{}, err
 		}
+		if agy, ok := r.agySession(ctx, Key{pid, start}); ok {
+			return agy, nil
+		}
 		pid = parent
 	}
 	return Session{}, errNoSession
 }
 
-// Nested reports whether pid runs under another Claude Code session, whose environment it inherits.
+// Nested reports whether pid runs under another Claude Code or agy session, whose environment it inherits.
 func (r *Registry) Nested(ctx context.Context, pid int) (bool, error) {
 	parent, _, err := r.lookup(pid)
 	if err != nil {
@@ -333,6 +344,7 @@ func (r *Registry) scan(ctx context.Context, check bool) (Listing, error) {
 				live.Sessions = append(live.Sessions, s)
 			}
 		}
+		live.Sessions = append(live.Sessions, r.agySessions(ctx)...)
 	}
 	r.reported = live.unavailable
 	return live, nil
@@ -380,6 +392,9 @@ func (r *Registry) withMode(s Session) Session {
 	}
 	return s
 }
+
+// Threaded reports a session without a native inbox, which gets messages through its own agent's interfaces.
+func (s Session) Threaded() bool { return s.Codex || s.Agy }
 
 // Live checks the exact stored process, without walking to another session.
 func (r *Registry) Live(ctx context.Context, key Key) (bool, error) {

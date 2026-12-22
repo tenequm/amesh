@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -99,6 +100,7 @@ func (r *Registry) lockDirs() map[string]string {
 }
 
 type openFiles struct {
+	agy   []AgyConversation // Artifacts holds the data directory of each open conversation database.
 	locks threadLocks
 	cwd   string
 }
@@ -134,6 +136,12 @@ func processFiles(ctx context.Context, pid int, dirs map[string]string) (openFil
 		}
 		if fd == "cwd" {
 			files.cwd = p
+		}
+		if id, found := strings.CutSuffix(filepath.Base(p), ".db"); found && filepath.Base(filepath.Dir(p)) == "conversations" {
+			open := AgyConversation{ID: id, Artifacts: filepath.Dir(filepath.Dir(p))}
+			if u, e := uuid.Parse(id); e == nil && u.String() == id && !slices.Contains(files.agy, open) {
+				files.agy = append(files.agy, open)
+			}
 		}
 		home, ok := dirs[filepath.Dir(p)]
 		if !ok {

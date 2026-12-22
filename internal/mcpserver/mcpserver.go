@@ -31,6 +31,15 @@ func CodexCall(ctx context.Context) CodexMetadata {
 	return CodexMetadata{Thread: thread, Turn: turn, Trigger: trigger, Message: message, Source: source}
 }
 
+// AgyCall returns the conversation that agy puts in a tool call's metadata.
+func AgyCall(ctx context.Context) registry.AgyConversation {
+	meta, _ := ctx.Value(callMetadata{}).(mcp.Meta)
+	id, _ := meta["antigravity.google/conversation_id"].(string)
+	root, _ := meta["antigravity.google/root_conversation_id"].(string)
+	artifacts, _ := meta["antigravity.google/artifacts_dir"].(string)
+	return registry.AgyConversation{ID: id, Root: root, Artifacts: artifacts}
+}
+
 type Caller func(context.Context) (registry.Session, error)
 
 // The close handle belongs to this registration, including when another pipe replaces it.
@@ -44,6 +53,8 @@ type MeshBackend interface {
 	// IsMember includes restored sessions whose pipes have not reconnected.
 	IsMember(key registry.Key) bool
 	HumanTurn(ctx context.Context, session registry.Session) error
+	// TakeHeld returns the messages that wait for an agy session's hook.
+	TakeHeld(session registry.Session) ([]string, error)
 	ListPeers(ctx context.Context, session registry.Session, filter string) (Directory, error)
 	SendMessage(ctx context.Context, session registry.Session, args SendArgs) (SendResult, error)
 }

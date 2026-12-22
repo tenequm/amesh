@@ -1,7 +1,9 @@
 package control
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -20,18 +22,29 @@ func localRequest(ctx context.Context, socket, method, path string, body io.Read
 	transport := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
-	return (&http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+	return (&http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req) // #nosec G704 -- the host is fixed and every connection goes to the daemon's Unix socket.
 }
 
-// Hook fails open: a missing or failing daemon must never block Claude Code.
+// Hook fails open: a missing or failing daemon must never block the agent.
 func Hook(ctx context.Context, socket string, in io.Reader, out io.Writer) {
-	resp, err := localRequest(ctx, socket, http.MethodPost, "/amesh/hooks", in)
+	input, err := io.ReadAll(in)
 	if err != nil {
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		_, _ = io.Copy(out, resp.Body)
+	resp, err := localRequest(ctx, socket, http.MethodPost, "/amesh/hooks", bytes.NewReader(input))
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			_, _ = io.Copy(out, resp.Body)
+			return
+		}
+	}
+	// agy parses every hook's output, so it needs an empty object where Claude Code takes no output.
+	var agy struct {
+		Event string `json:"hookEventName"`
+	}
+	if json.Unmarshal(input, &agy) == nil && agy.Event != "" {
+		_, _ = io.WriteString(out, "{}\n")
 	}
 }
 

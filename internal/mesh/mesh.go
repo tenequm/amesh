@@ -20,6 +20,7 @@ import (
 
 type Backend struct {
 	threads          map[string]threadDelivery
+	agyWakes         map[string]time.Time
 	links            map[string]replyLink
 	ctx              context.Context
 	socketDir        string
@@ -50,6 +51,7 @@ type Backend struct {
 
 type sessionRegistry interface {
 	SelfCheck(context.Context) error
+	AdoptAgy(ctx context.Context, key registry.Key, id, dataDir, cwd string)
 	Snapshot(context.Context) (registry.Listing, error)
 	Resolve(context.Context, int) (registry.Session, error)
 }
@@ -61,7 +63,7 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 	for _, home := range cfg.CodexHomes {
 		apps[home] = codex.New(home, cfg.CodexBin)
 	}
-	b := &Backend{threads: apps, links: map[string]replyLink{}, endpoints: make(map[string]endpoint), ack: client.Ack, cfg: cfg, sessions: sessions, relays: relays, client: client, members: make(map[string]member), localHops: make(map[[2]string]int64), wake: make(chan struct{}, 1)}
+	b := &Backend{threads: apps, agyWakes: map[string]time.Time{}, links: map[string]replyLink{}, endpoints: make(map[string]endpoint), ack: client.Ack, cfg: cfg, sessions: sessions, relays: relays, client: client, members: make(map[string]member), localHops: make(map[[2]string]int64), wake: make(chan struct{}, 1)}
 	if sessions != nil {
 		sessions.CodexStatus = func(home, thread string) string {
 			if app := apps[home]; app != nil {
@@ -77,10 +79,15 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 	s = b.boundSession(s)
 	key := s.MeshKey()
-	if s.Codex && !b.newHumanTurn(key, s.HumanTurn) {
+	if s.Threaded() && !b.newHumanTurn(key, s.HumanTurn) {
 		return nil
 	}
-	current, live, err := b.liveSession(ctx, key)
+	find := b.liveSession
+	if s.Agy {
+		// A running agy process has no socket, which otherwise marks an idle T3 Code thread.
+		find = b.targetSession
+	}
+	current, live, err := find(ctx, key)
 	if err != nil || !live || current.SessionID != s.SessionID {
 		return err
 	}
@@ -99,7 +106,7 @@ func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 			return err
 		}
 	}
-	if s.Codex {
+	if s.Threaded() {
 		b.mu.Lock()
 		if m, ok := b.members[key]; ok && s.HumanTurn > m.humanTurn {
 			m.humanTurn = s.HumanTurn
@@ -110,7 +117,7 @@ func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 	return nil
 }
 
-// newHumanTurn compares Codex turn IDs as strings, which orders them because they are UUIDv7.
+// newHumanTurn compares turn IDs as strings: a Codex UUIDv7, or the time and step of an agy prompt.
 func (b *Backend) newHumanTurn(key, turn string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()

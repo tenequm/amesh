@@ -618,6 +618,7 @@ const (
 	KindAgent                          Kind                       = "agent"
 	KindSession                        Kind                       = "session"
 	KindCodex                          Kind                       = "codex"
+	KindAgy                            Kind                       = "agy"
 	ErrorCodeBadRequest                ErrorCode                  = "bad_request"
 	ErrorCodeBadBody                   ErrorCode                  = "bad_body"
 	ErrorCodeEmptyText                 ErrorCode                  = "empty_text"

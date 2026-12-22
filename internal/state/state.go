@@ -47,6 +47,22 @@ type T3Session struct {
 	Entrypoint string `json:"entrypoint,omitempty"`
 	ClaudeCode string `json:"claudeCode,omitempty"`
 	StartedAt  int64  `json:"startedAt,omitempty"`
+	Agy        bool   `json:"agy,omitempty"`
+}
+
+// AgyMember is an agy conversation outside T3 Code.
+type AgyMember struct {
+	ID      string `json:"id"`
+	DataDir string `json:"dataDir"`
+	CWD     string `json:"cwd"`
+}
+
+// Held is a message that waits for a hook of its receiving session.
+type Held struct {
+	ID      string `json:"id"`
+	Text    string `json:"text"`
+	At      int64  `json:"at"`
+	Expires int64  `json:"expires"`
 }
 
 type T3Member struct {
@@ -58,6 +74,7 @@ type T3Member struct {
 
 type Member struct {
 	T3           T3Member     `json:"t3,omitzero"`
+	Agy          AgyMember    `json:"agy,omitzero"`
 	ThreadID     string       `json:"threadId,omitempty"`
 	Registration Registration `json:"registration,omitzero"`
 	ConfigDir    string       `json:"configDir,omitempty"`
@@ -81,12 +98,14 @@ type snapshot struct {
 	Log     string            `json:"log"`
 	IDs     map[string]Entry  `json:"ids"`
 	Members map[string]Member `json:"members"`
+	Held    map[string][]Held `json:"held,omitempty"`
 }
 
 // Older daemons recompute every key in members from a process or Codex identity.
 type diskSnapshot struct {
 	snapshot
-	T3Members map[string]Member `json:"t3Members,omitempty"`
+	T3Members  map[string]Member `json:"t3Members,omitempty"`
+	AgyMembers map[string]Member `json:"agyMembers,omitempty"`
 }
 
 type Store struct {
@@ -191,6 +210,12 @@ func readSnapshot(raw []byte) (snapshot, error) {
 	for key, member := range disk.T3Members {
 		if _, exists := data.Members[key]; exists || member.T3.ID == "" {
 			return data, errors.New("invalid persisted T3 member")
+		}
+		data.Members[key] = member
+	}
+	for key, member := range disk.AgyMembers {
+		if _, exists := data.Members[key]; exists || member.Agy.ID == "" {
+			return data, errors.New("invalid persisted agy member")
 		}
 		data.Members[key] = member
 	}
@@ -430,23 +455,85 @@ func (s *Store) Members() ([]Member, error) {
 	return out, nil
 }
 
+const maxHeld = 64
+
+// Hold stores a message for a session until TakeHeld or its expiry.
+func (s *Store) Hold(key string, m Held) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return err
+	}
+	next := s.data
+	next.Held = make(map[string][]Held, len(s.data.Held)+1)
+	now := time.Now().UnixNano()
+	for k, list := range s.data.Held {
+		if live := slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return h.Expires <= now }); len(live) > 0 {
+			next.Held[k] = live
+		}
+	}
+	if len(next.Held[key]) >= maxHeld {
+		return errors.New("too many messages are waiting for the session")
+	}
+	next.Held[key] = append(next.Held[key], m)
+	return s.persist(next)
+}
+
+// TakeHeld removes and returns the unexpired messages held for a session.
+func (s *Store) TakeHeld(key string) ([]Held, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.check(""); err != nil {
+		return nil, err
+	}
+	list := s.data.Held[key]
+	if len(list) == 0 {
+		return nil, nil
+	}
+	next := s.data
+	next.Held = maps.Clone(next.Held)
+	delete(next.Held, key)
+	if err := s.persist(next); err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixNano()
+	return slices.DeleteFunc(slices.Clone(list), func(h Held) bool { return h.Expires <= now }), nil
+}
+
+// HeldSince returns when the oldest unexpired message of each session arrived.
+func (s *Store) HeldSince() map[string]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]time.Time, len(s.data.Held))
+	now := time.Now().UnixNano()
+	for key, list := range s.data.Held {
+		for _, h := range list {
+			if h.Expires > now {
+				out[key] = time.Unix(0, h.At)
+				break
+			}
+		}
+	}
+	return out
+}
+
 func (s *Store) persist(next snapshot) error {
 	const pending = "delivered.pending"
 	f, err := s.root.OpenFile(pending, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
 	}
-	disk := diskSnapshot{snapshot: next}
+	disk := diskSnapshot{snapshot: next, T3Members: make(map[string]Member), AgyMembers: make(map[string]Member)}
+	disk.Members = make(map[string]Member, len(next.Members))
 	for key, member := range next.Members {
-		if member.T3.ID == "" {
-			continue
+		switch {
+		case member.T3.ID != "":
+			disk.T3Members[key] = member
+		case member.Agy.ID != "":
+			disk.AgyMembers[key] = member
+		default:
+			disk.Members[key] = member
 		}
-		if disk.T3Members == nil {
-			disk.T3Members = make(map[string]Member)
-			disk.Members = maps.Clone(next.Members)
-		}
-		disk.T3Members[key] = member
-		delete(disk.Members, key)
 	}
 	err = json.NewEncoder(f).Encode(disk)
 	if err == nil {

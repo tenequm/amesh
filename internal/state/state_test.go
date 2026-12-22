@@ -321,3 +321,42 @@ func TestT3SnapshotDowngrade(t *testing.T) {
 		t.Fatalf("missing members after restart: %+v", members)
 	}
 }
+
+func TestHeldMessages(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(s.Lock())
+	now := time.Now()
+	expired := Held{ID: "expired", At: 1, Expires: 2}
+	check(s.Hold("one", expired))
+	if len(s.HeldSince()) != 0 {
+		t.Fatal("an expired message still waits")
+	}
+	for i := range maxHeld {
+		check(s.Hold("one", Held{ID: fmt.Sprint(i), Text: "text", At: now.UnixNano() + int64(i), Expires: now.Add(time.Hour).UnixNano()}))
+	}
+	if s.Hold("one", Held{ID: "more", Expires: now.Add(time.Hour).UnixNano()}) == nil {
+		t.Fatal("no limit on waiting messages")
+	}
+	check(s.Close())
+	check(s.Lock())
+	if since := s.HeldSince(); len(since) != 1 || !since["one"].Equal(time.Unix(0, now.UnixNano())) {
+		t.Fatal(since)
+	}
+	held, err := s.TakeHeld("one")
+	if err != nil || len(held) != maxHeld || held[0].ID != "0" {
+		t.Fatal(len(held), err)
+	}
+	check(s.Close())
+	check(s.Lock())
+	if held, err = s.TakeHeld("one"); err != nil || len(held) != 0 {
+		t.Fatal("a taken message came back", held, err)
+	}
+	check(s.Close())
+}
