@@ -31,7 +31,11 @@ const (
 var ErrUnconfirmed = errors.New("app-server delivery was not confirmed")
 
 type rpcError struct {
-	Code int `json:"code"`
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    struct {
+		Reason string `json:"reason"`
+	} `json:"data"`
 }
 
 func (e *rpcError) Error() string { return fmt.Sprintf("app-server request failed (%d)", e.Code) }
@@ -40,18 +44,26 @@ type App struct {
 	home, socket, bin string
 	mu                sync.RWMutex
 	status            map[string]string
+	managed           map[string]bool
+	requests          chan connectRequest
+	current           *rpc
+	watching          bool
 }
 
 func New(home, bin string) *App {
-	return &App{home: home, bin: bin, socket: filepath.Join(home, "app-server-control", "app-server-control.sock"), status: map[string]string{}}
+	return &App{home: home, bin: bin, socket: filepath.Join(home, "app-server-control", "app-server-control.sock"), status: map[string]string{}, managed: map[string]bool{}, requests: make(chan connectRequest)}
 }
 
 type rpc struct {
-	send   func(context.Context, any) error
-	read   func(context.Context, *packet) error
-	close  func()
-	stderr func() string
-	id     int
+	send       func(context.Context, any) error
+	read       func(context.Context, *packet) error
+	close      func()
+	stderr     func() string
+	id         int
+	mu         sync.Mutex
+	pending    map[string]chan packet
+	done       chan struct{}
+	subscribed sync.Map
 }
 
 // withStderr stops a spawned app-server and adds the end of its stderr, since its stdout alone only shows EOF.
@@ -98,16 +110,38 @@ type packet struct {
 }
 
 func (r *rpc) call(ctx context.Context, method string, params, out any) error {
+	r.mu.Lock()
 	r.id++
-	if err := r.send(ctx, map[string]any{"id": r.id, "method": method, "params": params}); err != nil {
+	id := r.id
+	key := strconv.Itoa(id)
+	var reply chan packet
+	if r.pending != nil {
+		reply = make(chan packet, 1)
+		r.pending[key] = reply
+		defer func() { r.mu.Lock(); delete(r.pending, key); r.mu.Unlock() }()
+	}
+	r.mu.Unlock()
+	if err := r.send(ctx, map[string]any{"id": id, "method": method, "params": params}); err != nil {
 		return err
 	}
 	for {
 		var p packet
-		if err := r.read(ctx, &p); err != nil {
+		if reply != nil {
+			select {
+			case p = <-reply:
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-r.done:
+				select {
+				case p = <-reply:
+				default:
+					return ErrDisconnected
+				}
+			}
+		} else if err := r.read(ctx, &p); err != nil {
 			return err
 		}
-		if p.Method != "" || string(p.ID) != strconv.Itoa(r.id) {
+		if p.Method != "" || string(p.ID) != key {
 			continue
 		}
 		if p.Error != nil {
@@ -204,7 +238,16 @@ func (r *rpc) hosts(ctx context.Context, thread string) (bool, error) {
 func (a *App) Deliver(ctx context.Context, thread, id, content string, live func() bool) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	r, err := a.dial(ctx)
+	a.mu.RLock()
+	shared := a.watching
+	a.mu.RUnlock()
+	var r *rpc
+	var err error
+	if shared {
+		r, err = a.connection(ctx, false)
+	} else {
+		r, err = a.dial(ctx)
+	}
 	daemon := err == nil
 	if err != nil {
 		if _, statErr := os.Stat(a.socket); !errors.Is(statErr, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED) {
@@ -215,9 +258,11 @@ func (a *App) Deliver(ctx context.Context, thread, id, content string, live func
 			return false, err
 		}
 	}
-	defer r.close()
-	if err = r.init(ctx); err != nil {
-		return false, r.withStderr(err)
+	if !daemon || !shared {
+		defer r.close()
+		if err = r.init(ctx); err != nil {
+			return false, r.withStderr(err)
+		}
 	}
 	hosted := false
 	if daemon {
@@ -252,55 +297,239 @@ func (a *App) Status(thread string) string {
 	return a.status[thread]
 }
 
-func (a *App) monitor(ctx context.Context) error {
-	r, err := a.dial(ctx)
-	if err != nil {
-		return err
-	}
-	defer r.close()
-	if err = r.init(ctx); err != nil {
-		return err
-	}
-	for {
-		var p packet
-		if err = r.read(ctx, &p); err != nil {
-			return err
-		}
-		if p.Method != "thread/status/changed" && p.Method != "thread/closed" {
-			continue
-		}
-		var params struct {
-			ThreadID string `json:"threadId"`
-			Status   struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		}
-		if json.Unmarshal(p.Params, &params) != nil || params.ThreadID == "" {
-			continue
-		}
-		a.mu.Lock()
-		switch params.Status.Type {
-		case "active":
-			a.status[params.ThreadID] = "busy"
-		case "idle":
-			a.status[params.ThreadID] = "idle"
+var ErrDisconnected = errors.New("app-server disconnected")
+
+type connectRequest struct {
+	start  bool
+	result chan connection
+}
+type connection struct {
+	r   *rpc
+	err error
+}
+
+func (a *App) connection(ctx context.Context, start bool) (*rpc, error) {
+	a.mu.RLock()
+	r := a.current
+	a.mu.RUnlock()
+	if r != nil {
+		select {
+		case <-r.done:
+			return nil, ErrDisconnected
 		default:
-			delete(a.status, params.ThreadID)
+			return r, nil
 		}
-		a.mu.Unlock()
+	}
+	req := connectRequest{start, make(chan connection, 1)}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case a.requests <- req:
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-req.result:
+		return res.r, res.err
 	}
 }
 
-func (a *App) Watch(ctx context.Context) {
-	for ctx.Err() == nil {
-		_ = a.monitor(ctx)
-		a.mu.Lock()
-		clear(a.status)
-		a.mu.Unlock()
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Second):
+func (a *App) Manage(thread string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.managed[thread] = true
+}
+
+func (a *App) Forget(thread string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.managed, thread)
+	if a.current != nil {
+		a.current.subscribed.Delete(thread)
+	}
+}
+
+func (a *App) Changed(thread string) bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.managed[thread]
+}
+
+func (a *App) connect(ctx context.Context, start bool) (*rpc, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	r, err := a.dial(ctx)
+	if err != nil && start && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)) {
+		cmd := exec.CommandContext(ctx, a.bin, "app-server", "daemon", "start") // #nosec G204 G702 -- configured executable with fixed arguments.
+		cmd.Env = append(cmd.Environ(), "CODEX_HOME="+a.home)
+		if err = cmd.Run(); err != nil {
+			return nil, fmt.Errorf("codex app-server daemon start: %w", err)
+		}
+		for {
+			r, err = a.dial(ctx)
+			if err == nil || (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ECONNREFUSED)) {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 	}
+	if err != nil {
+		return nil, err
+	}
+	if err = r.init(ctx); err != nil {
+		r.close()
+		return nil, err
+	}
+	r.pending = map[string]chan packet{}
+	r.done = make(chan struct{})
+	return r, nil
+}
+
+// Watch owns the socket. Concurrent callers share the same initialization and reader.
+func (a *App) Watch(ctx context.Context) {
+	a.mu.Lock()
+	a.watching = true
+	a.mu.Unlock()
+	var r *rpc
+	var done <-chan struct{}
+	retry := time.NewTimer(0)
+	defer retry.Stop()
+	for {
+		var req connectRequest
+		select {
+		case <-ctx.Done():
+			if r != nil {
+				r.close()
+				<-done
+			}
+			return
+		case <-done:
+			a.mu.Lock()
+			a.current = nil
+			clear(a.status)
+			a.mu.Unlock()
+			r = nil
+			done = nil
+			retry.Reset(time.Second)
+			continue
+		case req = <-a.requests:
+		case <-retry.C:
+		}
+		var err error
+		if r == nil {
+			a.mu.RLock()
+			start := req.start || len(a.managed) > 0
+			a.mu.RUnlock()
+			r, err = a.connect(ctx, start)
+			if err != nil {
+				retry.Reset(time.Second)
+			} else {
+				retry.Stop()
+				done = r.done
+				a.mu.Lock()
+				a.current = r
+				for id := range a.managed {
+					a.managed[id] = true
+				}
+				a.mu.Unlock()
+				go a.readLoop(ctx, r)
+			}
+		}
+		if req.result != nil {
+			req.result <- connection{r, err}
+		}
+	}
+}
+
+func (a *App) readLoop(ctx context.Context, r *rpc) {
+	var writers sync.WaitGroup
+	defer close(r.done)
+	defer writers.Wait()
+	defer r.close()
+	for {
+		var p packet
+		if r.read(ctx, &p) != nil {
+			return
+		}
+		if p.Method == "" {
+			r.mu.Lock()
+			if reply := r.pending[string(p.ID)]; reply != nil {
+				delete(r.pending, string(p.ID))
+				reply <- p
+			}
+			r.mu.Unlock()
+			continue
+		}
+		var v struct {
+			Thread       string `json:"threadId"`
+			Conversation string `json:"conversationId"`
+			Status       struct {
+				Type string `json:"type"`
+			} `json:"status"`
+		}
+		if json.Unmarshal(p.Params, &v) != nil {
+			continue
+		}
+		id := v.Thread
+		if id == "" {
+			id = v.Conversation
+		}
+		if id == "" {
+			continue
+		}
+		a.mu.Lock()
+		_, managed := a.managed[id]
+		switch p.Method {
+		case "thread/closed", "thread/status/changed", "turn/completed", "turn/started":
+			switch {
+			case v.Status.Type == "active" || p.Method == "turn/started":
+				a.status[id] = "busy"
+			case v.Status.Type == "idle" || v.Status.Type == "systemError" || p.Method == "turn/completed":
+				a.status[id] = "idle"
+			default:
+				delete(a.status, id)
+				r.subscribed.Delete(id)
+			}
+			if managed {
+				a.managed[id] = true
+			}
+		}
+		a.mu.Unlock()
+		if len(p.ID) > 0 {
+			writers.Go(func() {
+				sendCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				if !managed && !a.descendant(sendCtx, r, id) {
+					return
+				}
+				refusal := map[string]any{"id": p.ID, "error": map[string]any{"code": -32603, "message": "Request declined"}}
+				if r.send(sendCtx, refusal) != nil {
+					r.close()
+				}
+			})
+		}
+	}
+}
+
+func (a *App) descendant(ctx context.Context, r *rpc, id string) bool {
+	seen := map[string]bool{}
+	for id != "" && !seen[id] {
+		seen[id] = true
+		var res threadResult
+		if r.call(ctx, "thread/read", map[string]string{"threadId": id}, &res) != nil {
+			return false
+		}
+		id = res.Thread.Parent
+		a.mu.RLock()
+		_, ok := a.managed[id]
+		a.mu.RUnlock()
+		if ok {
+			return true
+		}
+	}
+	return false
 }
