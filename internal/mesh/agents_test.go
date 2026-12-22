@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1161,5 +1162,51 @@ func TestAgentTextsMatchContract(t *testing.T) {
 	d := relay.Delivery{FromLauncher: true, ID: frame.MsgID, Message: envelope.Message{From: "uds:/tmp/cc-socks/a2d2eceb4c54a110.sock", FromSession: "pe_H6c0Zr8fYt2u", FromName: "review@webapp:mac", FromMode: "prompting", Body: body}}
 	if text, err := d.NativeText(); err != nil || text != frame.Message.Content {
 		t.Fatal("brief differs from the contract", err, text)
+	}
+}
+
+func TestSpawnRepeatNeedsNewHello(t *testing.T) {
+	for _, rolledBack := range []bool{false, true} {
+		var hello contract.HelloResponse
+		if err := json.Unmarshal(hubtest.Example(t, "helloResponse"), &hello); err != nil {
+			t.Fatal(err)
+		}
+		hello.Features = []string{"spawn", "spawn-clients"}
+		var mu sync.Mutex
+		hellos, spawns := 0, 0
+		b, _ := fixture(t, map[string]http.HandlerFunc{
+			"POST /peer/hello": func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				hellos++
+				json.NewEncoder(w).Encode(hello)
+			},
+			"POST /peer/spawns": func(w http.ResponseWriter, r *http.Request) {
+				var req contract.SpawnRequest
+				json.NewDecoder(r.Body).Decode(&req)
+				mu.Lock()
+				defer mu.Unlock()
+				spawns++
+				if spawns == 1 {
+					if rolledBack {
+						hello.Features = []string{"spawn"}
+					}
+					panic(http.ErrAbortHandler)
+				}
+				json.NewEncoder(w).Encode(contract.AgentResponse{Result: contract.AgentResult{ID: req.ID, State: "started", Address: new("worker@app:server")}})
+			},
+		})
+		fakeClaude(t, b)
+		s := testSession()
+		connect(t, b, s)
+		mu.Lock()
+		before := hellos
+		mu.Unlock()
+		res := b.SpawnAgent(t.Context(), s, contract.McpSpawnAgentArguments{Name: "worker", Project: "app", Brief: "check", Machine: new("server"), Client: new("codex")})
+		mu.Lock()
+		if hellos != before+1 || res.Started == rolledBack || rolledBack && (spawns != 1 || !strings.Contains(value(res.Reason), "still starting")) {
+			t.Error("unsafe repetition", rolledBack, hellos, spawns, value(res.Reason))
+		}
+		mu.Unlock()
 	}
 }

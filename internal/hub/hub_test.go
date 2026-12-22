@@ -770,13 +770,13 @@ func TestSpawnIDConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 2 {
-		if resp, err := c.Spawn(t.Context(), id); err != nil || resp.Result.ID != id.ID {
+		if resp, err := c.Spawn(t.Context(), id, new(uint64)); err != nil || resp.Result.ID != id.ID {
 			t.Fatal("replay", err)
 		}
 	}
 	other := id
 	other.Brief = "another task"
-	if _, err := c.Spawn(t.Context(), other); !hasCode(err, http.StatusConflict, contract.ErrorCodeIDConflict) {
+	if _, err := c.Spawn(t.Context(), other, new(uint64)); !hasCode(err, http.StatusConflict, contract.ErrorCodeIDConflict) {
 		t.Fatal("wrong conflict", err)
 	}
 }

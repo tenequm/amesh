@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"slices"
 	"strconv"
@@ -194,6 +195,13 @@ func (b *Backend) ask(ctx context.Context, q asking, local bool, request func(co
 		} else if local {
 			result = failed(err.Error())
 			break
+		} else if errors.Is(err, hub.ErrSpawnClients) {
+			if !possible {
+				result = failed("The hub does not support launching Codex agents.")
+			}
+			break
+		} else if errors.Is(err, hub.ErrNoHello) {
+			slog.Debug("launch not repeated yet", "id", q.ID, "error", err)
 		} else if h, ok := errors.AsType[*hub.HTTPError](err); ok && h.Body.Error != "" && h.Status < 500 && h.Status != 408 && h.Status != 401 && h.Body.Error != "superseded" {
 			if unknownSession(err) && !registered && b.reregister(ctx, q.Session) == nil {
 				registered = true
@@ -266,13 +274,14 @@ func (b *Backend) SpawnAgent(ctx context.Context, s registry.Session, in contrac
 			client = new(contract.SpawnClient(c))
 		}
 		local := machine == b.machineName(conn)
+		var unanswered uint64
 		result = b.ask(ctx, q, local, func(ctx context.Context) (contract.AgentResponse, error) {
 			if local {
 				launcher := contract.EndpointRef{Peer: caller.address, Name: envelope.NormalizeName(s.Name)}
 				e := contract.SpawnEvent{ID: q.ID, Launcher: launcher, Project: in.Project, Name: in.Name, Client: client, Model: in.Model}
 				return contract.AgentResponse{}, b.acceptLaunch(e, "", q.Session, in.Brief, time.Now().UnixMilli())
 			}
-			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Client: client, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)})
+			return b.client.Spawn(ctx, contract.SpawnRequest{ID: q.ID, From: contract.SpawnRequestFrom{Session: q.Session}, Machine: machine, Project: in.Project, Name: in.Name, Client: client, Model: in.Model, Brief: in.Brief, FromMode: optional(s.FromMode)}, &unanswered)
 		})
 	}
 	if result.State == "started" {
