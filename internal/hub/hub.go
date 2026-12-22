@@ -174,6 +174,12 @@ func (c *Client) open(ctx context.Context, method, route string, payload any, me
 			e.Body.Message = *wire.Message
 		}
 		_ = resp.Body.Close()
+		if e.Status == http.StatusForbidden {
+			msg := strings.ToLower(e.Body.Message)
+			if route == "/heartbeat" || method == http.MethodPut && strings.HasPrefix(route, "/sessions/") || e.Body.Error == contract.ErrorCodeNotMember && strings.Contains(msg, "network path") && strings.Contains(msg, "not allowed") {
+				c.http.CloseIdleConnections()
+			}
+		}
 		if seconds, parseErr := strconv.ParseInt(resp.Header.Get("Retry-After"), 10, 32); parseErr == nil && seconds > 0 {
 			e.RetryAfter = time.Duration(seconds) * time.Second
 		}

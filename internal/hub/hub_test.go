@@ -716,3 +716,34 @@ func TestReportRetryStopsAtLogChange(t *testing.T) {
 		}
 	})
 }
+
+func TestForbiddenNetworkReleasesConnection(t *testing.T) {
+	for _, tc := range []struct {
+		method, route, body string
+		drop                bool
+	}{
+		{"GET", "/peers", `{"error":"not_member","message":"The network path is not allowed."}`, true},
+		{"GET", "/peers", `{"error":"not_member","message":"Not a member."}`, false},
+		{"PUT", "/sessions/123-00000000", "forbidden", true},
+		{"POST", "/heartbeat", "forbidden", true},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			peers := make(chan string, 2)
+			srv := hubtest.New(t, map[string]http.HandlerFunc{tc.method + " /peer" + tc.route: func(w http.ResponseWriter, r *http.Request) {
+				peers <- r.RemoteAddr
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, tc.body)
+			}})
+			c := enrolled(t, srv.URL)
+			for range 2 {
+				if _, err := rpc[struct{}](t.Context(), c, tc.method, tc.route, nil); err == nil {
+					t.Fatal("expected 403")
+				}
+			}
+			first := <-peers
+			if (first != <-peers) != tc.drop {
+				t.Fatal("wrong connection reuse")
+			}
+		})
+	}
+}
