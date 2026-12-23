@@ -32,19 +32,37 @@ var t3ThreadID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$`)
 
 func ValidT3ThreadID(id string) bool { return t3ThreadID.MatchString(id) }
 
-const t3SenderNote = "[T3 Code: "
+const (
+	t3SenderNote = "[T3 Code: "
+	t3Handoff    = "\n\nUser message:\n"
+	peerEnvelope = "<cross-session-message"
+)
 
 // T3SenderNoted reports T3 Code's note on a prompt that another thread, a scheduled task or its tools sent.
 // T3 Code's ultrathink effort puts "Ultrathink:\n" before the note, and a context handoff puts the history
 // before "\n\nUser message:\n" and the note.
 func T3SenderNoted(prompt string) bool {
 	prompt = strings.TrimPrefix(prompt, "Ultrathink:\n")
-	return strings.HasPrefix(prompt, t3SenderNote) || strings.Contains(prompt, "\n\nUser message:\n"+t3SenderNote)
+	return strings.HasPrefix(prompt, t3SenderNote) || strings.Contains(prompt, t3Handoff+t3SenderNote)
+}
+
+// t3Prompt drops the history that a context handoff puts before a prompt that the user did not type.
+// The history can quote older peer messages.
+func t3Prompt(prompt string) string {
+	if strings.HasPrefix(prompt, t3SenderNote) || strings.HasPrefix(prompt, peerEnvelope) {
+		return prompt
+	}
+	for _, start := range []string{t3SenderNote, peerEnvelope} {
+		if i := strings.LastIndex(prompt, t3Handoff+start); i >= 0 {
+			return prompt[i+len(t3Handoff):]
+		}
+	}
+	return prompt
 }
 
 // HumanPrompt excludes the prompts that agents and tools write in place of the user.
 func HumanPrompt(prompt string) bool {
-	return !strings.HasPrefix(prompt, "<cross-session-message") && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
+	return !strings.HasPrefix(prompt, peerEnvelope) && !strings.HasPrefix(prompt, "<agent-message") && !strings.HasPrefix(prompt, "<task-notification>")
 }
 
 // Launch records keep sessions on disk under these field names, so a rename loses agents on upgrade.
@@ -111,7 +129,8 @@ type Registry struct {
 	agentPipes       map[*CodexPipe]bool
 	pipeOrder        uint64
 	CodexStatus      func(home, thread string) string
-	CodexComplete    func(string, [32]byte, string)
+	CodexComplete    func(Session, [32]byte, string)
+	CodexResume      func(t3 string) (home, thread string)
 	CodexLaunch      func(string) (Session, bool)
 	CodexManaged     func(thread string) (launch, folder string)
 	scanMu           sync.Mutex
@@ -161,11 +180,30 @@ func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {
 	return Session{}, errNoSession
 }
 
-// Nested reports whether pid runs under another Claude Code or agy session, whose environment it inherits.
+// Nested reports whether pid inherits its environment from another session.
 func (r *Registry) Nested(ctx context.Context, pid int) (bool, error) {
 	parent, _, err := r.lookup(pid)
 	if err != nil {
 		return false, err
+	}
+	// A Codex pipe is a sibling of the shell that launched the nested process.
+	r.mu.Lock()
+	hosts := make(map[int]bool)
+	for _, p := range r.codex {
+		hosts[p.parent] = true
+	}
+	for p := range r.agentPipes {
+		hosts[p.parent] = true
+	}
+	r.mu.Unlock()
+	for ancestor := parent; ancestor > 1 && len(hosts) > 0; {
+		if hosts[ancestor] {
+			return true, nil
+		}
+		ancestor, _, err = r.lookup(ancestor)
+		if err != nil {
+			return false, err
+		}
 	}
 	_, err = r.Resolve(ctx, parent)
 	if errors.Is(err, os.ErrNotExist) {

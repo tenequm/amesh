@@ -694,7 +694,7 @@ func TestCodexToolIdentity(t *testing.T) {
 	}
 	owner := uuid.NewString()
 	hold(owner)
-	ordinary := r.OpenCodexPipe(t.Context(), child())
+	ordinary := r.OpenCodexPipe(t.Context(), child(), "")
 	if ordinary == nil {
 		t.Fatal("missing owner")
 	}
@@ -710,7 +710,7 @@ func TestCodexToolIdentity(t *testing.T) {
 	hold(two.Session.SessionID)
 	childDir = home + "/work/app"
 	marked := r.OpenCodexAgent(child(), one.ID)
-	unmarked := r.OpenCodexPipe(t.Context(), child())
+	unmarked := r.OpenCodexPipe(t.Context(), child(), "")
 	for _, pipe := range []*registry.CodexPipe{marked, unmarked} {
 		if pipe == nil {
 			t.Fatal("missing agent pipe")

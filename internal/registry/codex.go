@@ -47,16 +47,19 @@ type threadRow struct {
 
 type CodexPipe struct {
 	registry              *Registry
-	launch                string
+	launch, t3            string
 	undecided             bool
 	key                   Key
 	parent                int
 	order                 uint64
 	cwd                   string
 	thread                threadLock
+	proven                bool
 	rollout, turn, status string
 	opened                time.Time
 	human, trigger        string
+	pendingHuman          string
+	history               bool
 	input                 [32]byte
 	offset                int64
 	locks                 threadLocks
@@ -219,7 +222,17 @@ func (r *Registry) unmarked(ctx context.Context, parent int, launches map[string
 	}
 }
 
-func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
+// A terminal Codex started inside a T3 thread inherits the ID but not T3's app-server arguments.
+func (r *Registry) t3CodexHost(ctx context.Context, parent int) bool {
+	_, args, err := r.command(parent)
+	if err != nil || len(args) == 0 || args[0] != "app-server" || !slices.Contains(args, "thread_unload_delay_secs=0") {
+		return false
+	}
+	nested, err := r.Nested(ctx, parent)
+	return err == nil && !nested
+}
+
+func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *CodexPipe {
 	parent, start, err := r.lookup(pid)
 	if err != nil || parent <= 1 {
 		return nil
@@ -228,8 +241,11 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 	if len(dirs) == 0 {
 		return nil
 	}
+	if t3 != "" && !r.t3CodexHost(ctx, parent) {
+		t3 = ""
+	}
 	files, err := processFiles(ctx, parent, dirs)
-	if err != nil || len(files.locks) == 0 {
+	if err != nil || len(files.locks) == 0 && t3 == "" {
 		return nil
 	}
 	own, err := processFiles(ctx, pid, nil)
@@ -248,13 +264,37 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 	}
 	maps.DeleteFunc(launches, func(_ string, here bool) bool { return !here })
 	undecided := r.unmarked(ctx, parent, launches)
+	var previous threadLock
+	if t3 != "" && r.CodexResume != nil {
+		previous.home, previous.id = r.CodexResume(t3)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pipeOrder++
-	p := &CodexPipe{registry: r, opened: time.Now(), key: Key{pid, start}, parent: parent, cwd: cwd, order: r.pipeOrder, status: "idle", locks: files.locks, checked: time.Now()}
+	p := &CodexPipe{registry: r, t3: t3, opened: time.Now(), key: Key{pid, start}, parent: parent, cwd: cwd, order: r.pipeOrder, status: "idle", locks: files.locks, checked: time.Now()}
 	if undecided {
 		// Codex restarts an agent's pipe without its launch id, so only a call can tell it from the owner's.
 		p.undecided = true
+		return p
+	}
+	if t3 != "" {
+		// Codex locks a thread before starting its pipe, so the only lock left over from other threads names this one.
+		// A second pipe for a T3 thread can belong to a subagent, which inherits the ID. Only a call tells them apart.
+		shared := false
+		for _, sibling := range r.codex {
+			shared = shared || sibling.parent == parent && sibling.t3 == t3
+			maps.DeleteFunc(candidates, func(lock threadLock, _ bool) bool {
+				return lock.id == sibling.thread.id && (sibling.t3 != t3 || sibling.thread.home != lock.home)
+			})
+		}
+		switch {
+		case shared:
+		case candidates[previous]:
+			p.thread = previous
+		case len(candidates) == 1:
+			p.thread = candidates.match("", "")
+		}
+		r.codex[pid] = p
 		return p
 	}
 	for _, sibling := range r.codex {
@@ -278,10 +318,17 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int) *CodexPipe {
 func (p *CodexPipe) Close() {
 	r := p.registry
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	delete(r.agentPipes, p)
 	if r.codex[p.key.PID] == p {
 		delete(r.codex, p.key.PID)
+	}
+	thread := p.thread
+	r.mu.Unlock()
+	// T3 can unload a thread between its final answer and the next presence scan.
+	if p.t3 != "" && thread.id != "" {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.readStatus(context.Background(), thread.home, thread.id)
 	}
 }
 
@@ -341,25 +388,38 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		return Session{}, os.ErrNotExist
 	}
 	if id != "" {
-		match := locks.match(p.thread.home, id)
+		if p.proven && p.thread.id != id {
+			r.mu.Unlock()
+			return Session{}, os.ErrNotExist
+		}
+		home := p.thread.home
+		if p.t3 != "" && !p.proven {
+			home = ""
+		}
+		match := locks.match(home, id)
 		if match.home != "" {
 			for _, sibling := range r.codex {
-				if sibling.thread.id == id && sibling.thread.home != match.home {
+				// A call names its thread, so it corrects what a T3 pipe inferred from the locks.
+				if p.t3 != "" && sibling != p && sibling.t3 != "" && !sibling.proven && sibling.thread.id == id {
+					sibling.thread = threadLock{}
+				}
+				if sibling.thread.id == id && (sibling.thread.home != match.home || sibling.t3 != p.t3) {
 					r.mu.Unlock()
 					return Session{}, os.ErrNotExist
 				}
-				if sibling != p && sibling.thread == match {
+				if sibling != p && sibling.thread == match && p.t3 == "" {
 					sibling.thread.id = ""
 				}
 			}
 			p.thread = match
+			p.proven = p.t3 != ""
 		}
 	}
 	home, thread := p.thread.home, p.thread.id
 	visible := locks[p.thread] && (id == "" || id == thread)
-	// The newest pipe under a parent owns its visible thread; an older one holds the thread that /new left loaded.
+	// Outside T3 the newest pipe owns the visible thread, and /new can leave an older one loaded.
 	for _, sibling := range r.codex {
-		if sibling.parent == parent && sibling.order > p.order && (sibling.thread.home == "" || sibling.thread.home == home) {
+		if p.t3 == "" && sibling.t3 == "" && sibling.parent == parent && sibling.order > p.order && (sibling.thread.home == "" || sibling.thread.home == home) {
 			visible = false
 		}
 	}
@@ -384,7 +444,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 			}
 		}
 	}
-	s := Session{Key: p.key, SessionID: thread, Codex: true, CWD: p.cwd, ConfigDir: home, Entrypoint: "codex", NameSource: "derived"}
+	s := Session{Key: p.key, SessionID: thread, T3ThreadID: p.t3, Codex: true, CWD: p.cwd, ConfigDir: home, Entrypoint: "codex", NameSource: "derived"}
 	if row := p.row; row != nil {
 		if row.Source != "" && row.Source != "user" {
 			return Session{}, os.ErrPermission
@@ -402,6 +462,8 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 			p.offset = 0
 			p.turn = ""
 			p.status = "idle"
+			p.human, p.pendingHuman, p.trigger = "", "", ""
+			p.input = [32]byte{}
 		}
 	}
 	if s.Name == "" {
@@ -469,22 +531,37 @@ func (p *CodexPipe) readStatus(ctx context.Context, home, thread string) {
 		line, err := reader.ReadSlice('\n')
 		n := int64(len(line))
 		oversized := errors.Is(err, bufio.ErrBufferFull)
-		var head []byte
+		var head, prompt []byte
 		if oversized {
 			head = bytes.Clone(line[:min(len(line), 512)])
+			// An attached image can make a T3 prompt this long, and only the prompt shows whether a human sent it.
+			if p.t3 != "" && p.trigger == "user" && bytes.Contains(head, []byte(`"role":"user"`)) {
+				prompt = bytes.Clone(line)
+			}
 		}
 		for errors.Is(err, bufio.ErrBufferFull) {
 			line, err = reader.ReadSlice('\n')
 			n += int64(len(line))
+			if prompt != nil {
+				prompt = append(prompt, line...)
+			}
 		}
 		if err != nil {
+			// A prompt can start before its MCP pipe. Only the still-open turn counts on replay.
+			if errors.Is(err, io.EOF) && p.pendingHuman != "" {
+				p.human, p.pendingHuman = p.pendingHuman, ""
+			}
 			return
 		}
 		p.offset += n
+		if prompt != nil {
+			line, oversized = prompt, false
+		}
 		if oversized {
 			// A long final answer cannot be parsed, but its turn still ended.
 			if bytes.Contains(head, []byte(`"type":"task_complete"`)) || bytes.Contains(head, []byte(`"type":"turn_aborted"`)) {
 				p.status = "idle"
+				p.pendingHuman = ""
 				p.input = [32]byte{}
 			}
 			p.trigger = ""
@@ -519,28 +596,62 @@ func (p *CodexPipe) readEvent(thread string, line []byte) {
 		p.turn = v.TurnID
 		p.trigger = ""
 		p.input = [32]byte{}
-		// Turns that started before this pipe opened are history, not human turns or peer turns to answer.
-		if !e.Timestamp.Before(p.opened) {
+		p.pendingHuman = ""
+		p.history = e.Timestamp.Before(p.opened)
+		if p.t3 != "" || !p.history {
 			p.trigger = v.Attribution.Trigger
-			if p.trigger == "user" {
+			if p.t3 == "" && p.trigger == "user" {
 				p.human = v.TurnID
 			}
 		}
-	case e.Type == "response_item" && v.Role == "user" && (p.trigger == codex.TurnTrigger || p.trigger == "queue"):
-		var parts []struct {
-			Text string `json:"text"`
-		}
-		if p.input != ([32]byte{}) || json.Unmarshal(v.Content, &parts) != nil || len(parts) != 1 || !strings.HasPrefix(parts[0].Text, "<cross-session-message") {
-			p.trigger = ""
-		} else {
-			p.input = sha256.Sum256([]byte(parts[0].Text))
-		}
+	case e.Type == "response_item" && v.Role == "user" && (p.t3 != "" || p.trigger == codex.TurnTrigger || p.trigger == "queue"):
+		p.readPrompt(v.Content)
 	case e.Type == "event_msg" && (v.Type == "task_complete" || v.Type == "turn_aborted") && (v.TurnID == p.turn || v.Type == "turn_aborted" && v.TurnID == ""):
 		p.status = "idle"
-		if v.Type == "task_complete" && (p.trigger == codex.TurnTrigger || p.trigger == "queue") && p.input != ([32]byte{}) && v.Last != "" && len(v.Last) <= 32<<10 && p.registry.CodexComplete != nil {
-			p.registry.CodexComplete(thread, p.input, v.Last)
+		p.pendingHuman = ""
+		if v.Type == "task_complete" && p.trigger != "" && p.input != ([32]byte{}) && v.Last != "" && len(v.Last) <= 32<<10 && p.registry.CodexComplete != nil {
+			p.registry.CodexComplete(Session{Codex: true, SessionID: thread, T3ThreadID: p.t3}, p.input, v.Last)
 		}
 		p.trigger = ""
 		p.input = [32]byte{}
 	}
+}
+
+// T3 submits peer input as a prompt. Match only a dedicated turn, including the message UUID,
+// so a steering message or a replay cannot forward an unrelated final answer.
+func (p *CodexPipe) readPrompt(content json.RawMessage) {
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(content, &parts) != nil || len(parts) == 0 {
+		p.trigger = ""
+		return
+	}
+	text := parts[0].Text
+	noted := false
+	if p.t3 != "" {
+		if strings.HasPrefix(text, "# AGENTS.md instructions for ") || strings.HasPrefix(text, "<environment_context>") {
+			return
+		}
+		text = t3Prompt(text)
+		if noted = T3SenderNoted(text); noted {
+			_, text, _ = strings.Cut(text, "\n\n")
+		}
+	}
+	if p.input != ([32]byte{}) {
+		p.trigger = ""
+		return
+	}
+	if len(parts) == 1 && strings.HasPrefix(text, peerEnvelope) {
+		p.input = sha256.Sum256([]byte(text))
+		return
+	}
+	if p.t3 != "" && p.trigger == "user" && !noted && HumanPrompt(text) {
+		if p.history {
+			p.pendingHuman = p.turn
+		} else {
+			p.human = p.turn
+		}
+	}
+	p.trigger = ""
 }

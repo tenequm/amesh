@@ -295,6 +295,9 @@ func (b *Backend) targetSession(ctx context.Context, key string) (registry.Sessi
 	if m.session.Threaded() && m.session.LaunchSession != "" {
 		return m.session, true, nil
 	}
+	if m.session.Codex && m.session.T3ThreadID != "" && m.pipes == 0 {
+		return m.session, m.withinIdleTTL() && b.eligible(m.session), nil
+	}
 	s, err := b.sessions.Resolve(ctx, m.session.PID)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return registry.Session{}, false, err

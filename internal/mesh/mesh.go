@@ -95,6 +95,13 @@ func New(cfg config.Config, sessions *registry.Registry, relays *relay.Manager, 
 			}
 			return ""
 		}
+		sessions.CodexResume = func(t3 string) (string, string) {
+			m, ok := b.member((registry.Session{T3ThreadID: t3}).MeshKey())
+			if ok && m.session.Codex && m.session.T3ThreadID == t3 {
+				return m.session.ConfigDir, m.session.SessionID
+			}
+			return "", ""
+		}
 		sessions.CodexComplete = b.completedThread
 		sessions.CodexManaged = b.managedLaunch
 		sessions.CodexLaunch = b.codexCaller
@@ -109,8 +116,8 @@ func (b *Backend) HumanTurn(ctx context.Context, s registry.Session) error {
 		return nil
 	}
 	find := b.liveSession
-	if s.Agy {
-		// liveSession leaves out threads that are reached through T3 Code, which a running agy thread always is.
+	if s.Agy || s.Codex && s.T3ThreadID != "" {
+		// T3 threads without native sockets are excluded by liveSession.
 		find = b.targetSession
 	}
 	current, live, err := find(ctx, key)

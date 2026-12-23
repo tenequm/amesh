@@ -420,6 +420,16 @@ func TestUnreportedT3ProcessEnds(t *testing.T) {
 }
 
 func TestT3HubWakeAndReplay(t *testing.T) {
+	t.Run("Claude", func(t *testing.T) { testT3HubWakeAndReplay(t, t3Session()) })
+	t.Run("Codex", func(t *testing.T) {
+		s := t3Session()
+		s.Codex, s.Entrypoint, s.SocketPath, s.ConfigDir = true, "codex", "", "/example/codex"
+		testT3HubWakeAndReplay(t, s)
+	})
+}
+
+func testT3HubWakeAndReplay(t *testing.T, s registry.Session) {
+	t.Helper()
 	reports := make(chan contract.StateReport, 3)
 	var attempts atomic.Int32
 	b, _ := fixture(t, map[string]http.HandlerFunc{
@@ -438,8 +448,8 @@ func TestT3HubWakeAndReplay(t *testing.T) {
 		},
 	})
 	b.cfg.T3Bin = fakeT3(t)
-	s := t3Session()
-	b.cfg.ClaudeConfigDirs = []string{s.ConfigDir}
+	b.cfg.ClaudeConfigDirs = []string{"/example/claude"}
+	b.cfg.CodexHomes = []string{"/example/codex"}
 	p, err := b.Connect(t.Context(), s)
 	if err != nil {
 		t.Fatal(err)
@@ -581,5 +591,36 @@ func TestRunningT3HolderKeepsThread(t *testing.T) {
 	connect(claim)
 	if m, ok := b.member(s.MeshKey()); !ok || m.session.Key != reparented.Key {
 		t.Fatal("the thread stayed with an exited process")
+	}
+}
+
+func TestRunningCodexHolderKeepsThread(t *testing.T) {
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	b.client = hub.New(config.Config{})
+	claude := t3Session()
+	b.cfg.ClaudeConfigDirs = []string{claude.ConfigDir}
+	b.cfg.CodexHomes = []string{"/example/codex"}
+	holder := registry.Session{Codex: true, ConfigDir: "/example/codex", Entrypoint: "codex", T3ThreadID: claude.T3ThreadID, PID: claude.PID + 1, ProcStart: "codex", SessionID: "00000000-0000-4000-8000-000000000001", Name: "worker", Project: "demo"}
+	agy := registry.Session{Agy: true, Entrypoint: registry.T3Entrypoint, T3ThreadID: claude.T3ThreadID, PID: claude.PID + 2, ProcStart: "agy", SessionID: "00000000-0000-4000-8000-000000000002", Name: "worker", Project: "demo", CWD: t.TempDir()}
+	*r = testRegistry{claude, holder, agy}
+	connect := func(s registry.Session) {
+		t.Helper()
+		p, err := b.Connect(t.Context(), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+	}
+	connect(holder)
+	connect(claude)
+	if m, ok := b.member(holder.MeshKey()); !ok || m.session.Key != holder.Key {
+		t.Fatal("Claude took over a running Codex thread")
+	}
+	if _, ok := b.member(claude.Key.MeshKey()); !ok {
+		t.Fatal("Claude lost its process identity")
+	}
+	connect(agy)
+	if m, ok := b.member(holder.MeshKey()); !ok || m.session.Key != agy.Key {
+		t.Fatal("the newest agy process did not take the thread")
 	}
 }
