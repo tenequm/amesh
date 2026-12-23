@@ -309,6 +309,32 @@ func TestLaunchedCodexPipe(t *testing.T) {
 	}
 }
 
+func TestJoinT3(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	run := func(ctx context.Context, errs ...error) (int, time.Duration) {
+		calls, start := 0, time.Now()
+		joinT3(ctx, log, func() error {
+			err := errs[min(calls, len(errs)-1)]
+			calls++
+			return err
+		})
+		return calls, time.Since(start)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if calls, took := run(t.Context(), os.ErrNotExist, errors.New("taken"), nil); calls != 3 || took != 3*joinRetry {
+			t.Fatal("wrong retries", calls, took)
+		}
+		if calls, _ := run(t.Context(), os.ErrPermission); calls != 1 {
+			t.Fatal("retried a subagent", calls)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if calls, took := run(ctx, os.ErrNotExist); calls != 10 || took != time.Minute {
+			t.Fatal("wrong backoff", calls, took)
+		}
+	})
+}
+
 func TestPipeT3ThreadFallsBackForOlderDaemon(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")

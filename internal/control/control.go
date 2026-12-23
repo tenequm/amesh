@@ -26,6 +26,11 @@ import (
 	"github.com/tenequm/amesh/internal/registry"
 )
 
+const (
+	joinRetry    = 500 * time.Millisecond
+	joinRetryMax = 10 * time.Second
+)
+
 type meshService interface {
 	AgentStop(ctx context.Context, id string, session registry.Session, text string, tasks, failure bool) error
 	mcpserver.MeshBackend
@@ -242,6 +247,24 @@ func (d *daemon) resolvePipe(ctx context.Context, pid int) (registry.Session, er
 	}
 }
 
+// joinT3 repeats a failed join, because a T3 thread that never calls a tool has no other way into the mesh.
+func joinT3(ctx context.Context, log *slog.Logger, join func() error) {
+	for wait := joinRetry; ; wait = min(2*wait, joinRetryMax) {
+		err := join()
+		if err == nil || ctx.Err() != nil || errors.Is(err, os.ErrPermission) {
+			return
+		}
+		if wait == joinRetry {
+			log.Info("T3 thread not joined yet", "cause", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
 func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	pid, _ := r.Context().Value(peerPID{}).(int)
 	log := slog.With("pid", pid)
@@ -306,8 +329,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		handle, err = d.lane.Connect(r.Context(), s, parent)
 	}
 	if err != nil && codex != nil && s.T3ThreadID != "" {
-		// T3 Code can start a thread's Codex while its previous session is still closing. Each call tries again.
-		log.Info("T3 thread not joined yet", "cause", err)
+		// T3 Code can start a thread's Codex while its previous session is still closing, so joinT3 tries again.
 		handle, err = nil, nil
 	}
 	if err != nil {
@@ -379,6 +401,30 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	if err = rw.Flush(); err != nil {
 		return
+	}
+	if parent == "" && codex != nil && codex.T3() && handle == nil {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		d.work.Go(func() {
+			joinT3(ctx, log, func() error {
+				current, e := codex.Session(ctx, "")
+				if e != nil {
+					return e
+				}
+				bindMu.Lock()
+				defer bindMu.Unlock()
+				if closed || handle != nil || d.meshExcluded(current) {
+					return nil
+				}
+				if e = bind(ctx, current); e != nil {
+					return e
+				}
+				d.mu.Lock()
+				reg.key = current.Key
+				d.mu.Unlock()
+				return nil
+			})
+		})
 	}
 	caller := func(ctx context.Context) (registry.Session, error) {
 		if codex != nil {

@@ -531,6 +531,48 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		want(t, first, "", one)
 		want(t, second, "", two)
 	})
+	t.Run("lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		unbound(t, p)
+		want(t, p, "", h.lock())
+	})
+	t.Run("resumed among locks after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		one := h.lock()
+		h.lock()
+		unbound(t, p)
+		h.CodexResume = func(string) (string, string) { return h.home, one }
+		want(t, p, "", one)
+	})
+	t.Run("agent lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		agent := h.lock()
+		h.CodexManaged = func(id string) (string, string) {
+			if id == agent {
+				return "launch", h.home
+			}
+			return "", ""
+		}
+		unbound(t, p)
+		want(t, p, "", h.lock())
+	})
+	t.Run("unreadable state", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		db := filepath.Join(h.home, stateDB)
+		if err := os.WriteFile(db, []byte("not a database, so every query of it fails"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := h.open("one")
+		unbound(t, p)
+		if err := os.Remove(db); err != nil {
+			t.Fatal(err)
+		}
+		want(t, p, "", one)
+	})
 	t.Run("subagent", func(t *testing.T) {
 		h := start(t)
 		one := h.lock()
