@@ -49,7 +49,7 @@ type threadRow struct {
 type CodexPipe struct {
 	registry              *Registry
 	launch, t3            string
-	undecided             bool
+	undecided, shared     bool
 	key                   Key
 	parent                int
 	order                 uint64
@@ -279,7 +279,7 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 		return p
 	}
 	if t3 != "" {
-		p.infer(candidates, previous)
+		p.infer(candidates, previous, nil)
 		r.codex[pid] = p
 		return p
 	}
@@ -304,26 +304,36 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 // T3 reports whether T3 Code started the pipe's Codex.
 func (p *CodexPipe) T3() bool { return p.t3 != "" }
 
-// infer names the thread of a T3 pipe from the locks its host holds. The caller holds the registry's mu.
-func (p *CodexPipe) infer(candidates threadLocks, previous threadLock) {
-	// Codex locks a thread before starting its pipe, so the only lock left over from other threads names this one.
-	// A second pipe for a T3 thread can belong to a subagent, which inherits the ID. Only a call tells them apart.
+// infer names the thread of a T3 pipe from the locks its host holds. seen holds the locks of the probe before, or nil when the pipe opens.
+// The caller holds the registry's mu.
+func (p *CodexPipe) infer(candidates threadLocks, previous threadLock, seen threadLocks) {
+	unresolved := false
 	for _, sibling := range p.registry.codex {
 		if sibling == p {
 			continue
 		}
-		if sibling.parent == p.parent && sibling.t3 == p.t3 {
-			return
+		if sibling.parent == p.parent {
+			// A second pipe for a T3 thread can belong to a subagent, which inherits the ID. Only a call tells them apart, even after one closes.
+			if sibling.t3 == p.t3 {
+				p.shared, sibling.shared = true, true
+			}
+			unresolved = unresolved || sibling.thread.id == ""
 		}
 		maps.DeleteFunc(candidates, func(lock threadLock, _ bool) bool {
 			return lock.id == sibling.thread.id && (sibling.t3 != p.t3 || sibling.thread.home != lock.home)
 		})
 	}
-	switch {
-	case candidates[previous]:
+	if p.shared {
+		return
+	}
+	if candidates[previous] {
 		p.thread = previous
-	case len(candidates) == 1:
-		p.thread = candidates.match("", "")
+		return
+	}
+	// Codex locks a thread before starting its pipe, so when the pipe opens, the only lock left over from other threads names this one.
+	// A lock that appears later can belong to a thread whose pipe is still starting or has no thread yet either.
+	if only := candidates.match("", ""); len(candidates) == 1 && (seen == nil || seen[only] && !unresolved) {
+		p.thread = only
 	}
 }
 
@@ -374,17 +384,25 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	if p.launch != "" {
 		return Session{}, os.ErrNotExist
 	}
+	r.mu.Lock()
+	unnamed := p.t3 != "" && id == "" && p.thread.id == ""
+	waiting := id == "" && p.undecided || unnamed && p.shared
+	r.mu.Unlock()
+	if waiting {
+		return Session{}, fmt.Errorf("only a tool call can name the thread: %w", os.ErrNotExist)
+	}
 	p.mu.Lock()
 	locks := p.locks
+	var seen threadLocks
 	stale := fresh || time.Since(p.checked) >= codexRecheck
 	p.mu.Unlock()
 	if stale {
 		files, e := processFiles(ctx, parent, r.lockDirs())
 		if e != nil && fresh {
-			return Session{}, fmt.Errorf("%w: reading the locks of Codex: %w", os.ErrNotExist, e)
+			return Session{}, fmt.Errorf("cannot read the thread locks of Codex (%s): %w", e.Error(), os.ErrNotExist)
 		}
 		if e == nil {
-			locks = files.locks
+			seen, locks = locks, files.locks
 			p.mu.Lock()
 			p.locks, p.checked = locks, time.Now()
 			p.mu.Unlock()
@@ -392,7 +410,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	}
 	var candidates threadLocks
 	var previous threadLock
-	if p.t3 != "" && id == "" {
+	if unnamed && seen != nil {
 		// The mesh callbacks take its lock, so they run before mu.
 		candidates = maps.Clone(locks)
 		maps.DeleteFunc(candidates, func(lock threadLock, _ bool) bool {
@@ -404,9 +422,6 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		}
 	}
 	r.mu.Lock()
-	if candidates != nil && !p.undecided && p.thread.id == "" {
-		p.infer(candidates, previous)
-	}
 	if p.undecided && locks.match("", id).id != "" && id != "" {
 		p.undecided = false
 		r.codex[p.key.PID] = p
@@ -414,6 +429,9 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	if r.codex[p.key.PID] != p {
 		r.mu.Unlock()
 		return Session{}, os.ErrNotExist
+	}
+	if candidates != nil && p.thread.id == "" {
+		p.infer(candidates, previous, seen)
 	}
 	if id != "" {
 		if p.proven && p.thread.id != id {
@@ -453,7 +471,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	}
 	r.mu.Unlock()
 	if thread == "" {
-		return Session{}, fmt.Errorf("%w: no lock names the thread", os.ErrNotExist)
+		return Session{}, fmt.Errorf("no lock names the thread: %w", os.ErrNotExist)
 	}
 	if launch, _ := r.managed(thread); !visible || launch != "" {
 		return Session{}, os.ErrNotExist
@@ -471,7 +489,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		} else if p.row == nil {
 			// Without the state row, thread_source cannot be checked, so stay hidden while the database exists.
 			if _, statErr := os.Stat(filepath.Join(home, stateDB)); statErr == nil {
-				return Session{}, fmt.Errorf("%w: reading the state of Codex: %w", os.ErrNotExist, e)
+				return Session{}, fmt.Errorf("cannot read the thread state of Codex (%s): %w", e.Error(), os.ErrNotExist)
 			}
 		}
 	}

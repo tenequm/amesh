@@ -535,7 +535,34 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		h := start(t)
 		p := h.open("one")
 		unbound(t, p)
-		want(t, p, "", h.lock())
+		one := h.lock()
+		unbound(t, p)
+		want(t, p, "", one)
+	})
+	t.Run("another thread's lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		two := h.lock()
+		unbound(t, first)
+		second := h.open("two")
+		unbound(t, first)
+		one := h.lock()
+		unbound(t, first)
+		want(t, first, "", one)
+		want(t, second, "", two)
+	})
+	t.Run("two pipes before their locks", func(t *testing.T) {
+		h := start(t)
+		first, second := h.open("one"), h.open("two")
+		two := h.lock()
+		for range 2 {
+			unbound(t, first)
+			unbound(t, second)
+		}
+		one := h.lock()
+		want(t, second, two, two)
+		unbound(t, first)
+		want(t, first, one, one)
 	})
 	t.Run("resumed among locks after the pipe", func(t *testing.T) {
 		h := start(t)
@@ -557,7 +584,9 @@ func TestCodexT3PipeBinding(t *testing.T) {
 			return "", ""
 		}
 		unbound(t, p)
-		want(t, p, "", h.lock())
+		one := h.lock()
+		unbound(t, p)
+		want(t, p, "", one)
 	})
 	t.Run("unreadable state", func(t *testing.T) {
 		h := start(t)
@@ -579,8 +608,26 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		first := h.open("one")
 		h.CodexResume = func(string) (string, string) { return h.home, one }
 		h.lock()
-		unbound(t, h.open("one"))
+		second := h.open("one")
+		unbound(t, second)
 		want(t, first, "", one)
+		first.Close()
+		checked := second.checked
+		unbound(t, second)
+		if second.checked != checked {
+			t.Fatal("probed the locks for a pipe that only a call can identify")
+		}
+	})
+	t.Run("subagent beside an unidentified pipe", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		second := h.open("one")
+		one := h.lock()
+		second.Close()
+		for range 2 {
+			unbound(t, first)
+		}
+		want(t, first, one, one)
 	})
 	t.Run("replaced thread", func(t *testing.T) {
 		h := start(t)

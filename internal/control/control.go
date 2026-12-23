@@ -248,19 +248,16 @@ func (d *daemon) resolvePipe(ctx context.Context, pid int) (registry.Session, er
 }
 
 // joinT3 repeats a failed join, because a T3 thread that never calls a tool has no other way into the mesh.
-func joinT3(ctx context.Context, log *slog.Logger, join func() error) {
+func joinT3(ctx context.Context, log *slog.Logger, cause error, join func() error) {
+	log.Info("T3 thread not joined yet", "cause", cause)
 	for wait := joinRetry; ; wait = min(2*wait, joinRetryMax) {
-		err := join()
-		if err == nil || ctx.Err() != nil || errors.Is(err, os.ErrPermission) {
-			return
-		}
-		if wait == joinRetry {
-			log.Info("T3 thread not joined yet", "cause", err)
-		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(wait):
+		}
+		if err := join(); err == nil || errors.Is(err, os.ErrPermission) {
+			return
 		}
 	}
 }
@@ -290,11 +287,12 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		codex = d.registry.OpenCodexPipe(r.Context(), pid, r.URL.Query().Get("t3Thread"))
 	}
 	var s registry.Session
+	var pending error
 	if codex != nil {
 		defer codex.Close()
 		s, err = codex.Session(r.Context(), "")
 		if errors.Is(err, os.ErrNotExist) {
-			err = nil
+			pending, err = err, nil
 		}
 	} else {
 		s, err = d.resolvePipe(r.Context(), pid)
@@ -330,7 +328,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil && codex != nil && s.T3ThreadID != "" {
 		// T3 Code can start a thread's Codex while its previous session is still closing, so joinT3 tries again.
-		handle, err = nil, nil
+		handle, pending, err = nil, err, nil
 	}
 	if err != nil {
 		http.Error(w, "cannot register session", http.StatusServiceUnavailable)
@@ -402,18 +400,21 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	if err = rw.Flush(); err != nil {
 		return
 	}
-	if parent == "" && codex != nil && codex.T3() && handle == nil {
+	if pending != nil && codex.T3() {
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		d.work.Go(func() {
-			joinT3(ctx, log, func() error {
+			joinT3(ctx, log, pending, func() error {
+				bindMu.Lock()
+				defer bindMu.Unlock()
+				if closed || handle != nil {
+					return nil
+				}
 				current, e := codex.Session(ctx, "")
 				if e != nil {
 					return e
 				}
-				bindMu.Lock()
-				defer bindMu.Unlock()
-				if closed || handle != nil || d.meshExcluded(current) {
+				if d.meshExcluded(current) {
 					return nil
 				}
 				if e = bind(ctx, current); e != nil {
