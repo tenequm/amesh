@@ -20,7 +20,7 @@ func flags(t *testing.T, args ...string) *Flags {
 
 func cleanEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_CODEX_BIN", "AMESH_T3_BIN", "AMESH_CLAUDE_BIN", "AMESH_SPAWN_MAX", "AMESH_SPAWN_ROOTS", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
+	for _, name := range []string{"AMESH_STATE_DIR", "AMESH_SOCKET_PATH", "AMESH_CLAUDE_CONFIG_DIRS", "AMESH_CODEX_HOMES", "CODEX_HOME", "AMESH_CODEX_BIN", "AMESH_T3_BIN", "T3CODE_HOME", "AMESH_CLAUDE_BIN", "AMESH_SPAWN_MAX", "AMESH_SPAWN_ROOTS", "AMESH_EXCLUDE", "AMESH_MACHINE_NAME", "AMESH_HUB_URL"} {
 		t.Setenv(name, "")
 		if err := os.Unsetenv(name); err != nil {
 			t.Fatal(err)
@@ -69,9 +69,19 @@ func TestT3Bin(t *testing.T) {
 	if err != nil || c.T3Bin != "/home/test/bin/t3" {
 		t.Fatal(c.T3Bin, err)
 	}
+	if c.T3Home != "/home/test/.t3" {
+		t.Fatal(c.T3Home)
+	}
+	t.Setenv("T3CODE_HOME", "/data/t3")
 	c, err = flags(t, "-t3-bin", "t3-preview").Resolve()
-	if err != nil || c.T3Bin != "t3-preview" {
-		t.Fatal(c.T3Bin, err)
+	if err != nil || c.T3Bin != "t3-preview" || c.T3Home != "/data/t3" {
+		t.Fatal(c.T3Bin, c.T3Home, err)
+	}
+	for value, want := range map[string]string{"": "/home/test/.t3", " ~/t3 ": "/home/test/t3", "relative": "/home/test/.t3"} {
+		t.Setenv("T3CODE_HOME", value)
+		if c, err = flags(t).Resolve(); err != nil || c.T3Home != want {
+			t.Fatal(value, c.T3Home, err)
+		}
 	}
 }
 

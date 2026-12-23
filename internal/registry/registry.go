@@ -131,6 +131,8 @@ type Registry struct {
 	CodexStatus      func(home, thread string) string
 	CodexComplete    func(Session, [32]byte, string)
 	CodexResume      func(t3 string) (home, thread string)
+	T3State          string // the database of T3 Code
+	t3StateWarning   sync.Once
 	CodexLaunch      func(string) (Session, bool)
 	CodexManaged     func(thread string) (launch, folder string)
 	scanMu           sync.Mutex

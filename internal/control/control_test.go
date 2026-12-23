@@ -222,6 +222,42 @@ func TestPipeReportsT3Thread(t *testing.T) {
 	check("", false)
 }
 
+type closingMesh struct {
+	meshService
+	closed atomic.Bool
+}
+
+func (m *closingMesh) Connect(context.Context, registry.Session) (io.Closer, error) {
+	return closerFunc(func() { time.Sleep(100 * time.Millisecond); m.closed.Store(true) }), nil
+}
+
+func TestStoppingDaemonWaitsForMemberClose(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir, _ := liveEntry(t)
+	mesh := new(closingMesh)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := daemon{ctx: ctx, registry: registry.New([]string{dir}), mesh: mesh, pipes: make(map[*registration]struct{})}
+	server := http.Server{ConnContext: connContext, ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(d.upgrade)}
+	ln, err := listen(t.Context(), "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped })
+	conn, err := dialPipe(t.Context(), "test.sock", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cancel()
+	d.work.Wait()
+	if !mesh.closed.Load() {
+		t.Fatal("the daemon stopped before its member was closed")
+	}
+}
+
 type agentMesh struct {
 	meshService
 	t *testing.T
