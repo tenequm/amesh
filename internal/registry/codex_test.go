@@ -564,6 +564,53 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		unbound(t, first)
 		want(t, first, one, one)
 	})
+	record := func(t *testing.T, h host, rows ...string) {
+		t.Helper()
+		h.T3State = filepath.Join(h.home, "statev2.sqlite")
+		sql := "create table if not exists orchestration_v2_projection_provider_threads (thread_id text, driver text, payload_json text);"
+		for i := 0; i < len(rows); i += 3 {
+			sql += "insert into orchestration_v2_projection_provider_threads values ('" + rows[i] + "','" + rows[i+1] + "','{\"nativeThreadRef\":{\"nativeId\":\"" + rows[i+2] + "\"}}');"
+		}
+		if out, err := exec.CommandContext(t.Context(), sqliteCommand, h.T3State, sql).CombinedOutput(); err != nil {
+			t.Fatal(string(out), err)
+		}
+	}
+	t.Run("recorded threads that start together", func(t *testing.T) {
+		h := start(t)
+		one, two, three := h.lock(), h.lock(), h.lock()
+		first, second, third := h.open("one"), h.open("two"), h.open("three")
+		unbound(t, first)
+		unbound(t, second)
+		record(t, h, "one", "codex", one, "two", "codex", two, "three", "claudeAgent", three, "three", "codex", three)
+		want(t, second, "", two)
+		want(t, first, "", one)
+		want(t, third, "", three)
+	})
+	t.Run("recorded thread at the pipe's start", func(t *testing.T) {
+		h := start(t)
+		old, current := h.lock(), h.lock()
+		h.CodexResume = func(string) (string, string) { return h.home, old }
+		record(t, h, "one", "codex", current)
+		want(t, h.open("one"), "", current)
+	})
+	t.Run("record without a lock", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		record(t, h, "one", "codex", uuid.NewString())
+		want(t, h.open("one"), "", one)
+	})
+	t.Run("unusable records", func(t *testing.T) {
+		h := start(t)
+		one, two := h.lock(), h.lock()
+		record(t, h, "one", "codex", one, "one", "codex", two)
+		p := h.open("one")
+		unbound(t, p)
+		if err := os.WriteFile(h.T3State, []byte("not a database, so every query of it fails"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unbound(t, p)
+		want(t, p, two, two)
+	})
 	t.Run("resumed among locks after the pipe", func(t *testing.T) {
 		h := start(t)
 		p := h.open("one")

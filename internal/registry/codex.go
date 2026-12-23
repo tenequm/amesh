@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"os"
 	"os/exec"
@@ -266,8 +267,8 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 	maps.DeleteFunc(launches, func(_ string, here bool) bool { return !here })
 	undecided := r.unmarked(ctx, parent, launches)
 	var previous threadLock
-	if t3 != "" && r.CodexResume != nil {
-		previous.home, previous.id = r.CodexResume(t3)
+	if t3 != "" {
+		previous = r.lastThread(ctx, t3, candidates)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -299,6 +300,44 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 	}
 	r.codex[pid] = p
 	return p
+}
+
+// lastThread names the Codex thread that T3 Code records for a T3 thread and the host holds, or else the one the mesh knew it by.
+func (r *Registry) lastThread(ctx context.Context, t3 string, locks threadLocks) threadLock {
+	if id := r.recordedThread(ctx, t3); id != "" {
+		if lock := locks.match("", id); lock.id == id {
+			return lock
+		}
+	}
+	var last threadLock
+	if r.CodexResume != nil {
+		last.home, last.id = r.CodexResume(t3)
+	}
+	return last
+}
+
+// recordedThread reads T3 Code's own database, which is no public interface: any surprise leaves the thread to the locks.
+func (r *Registry) recordedThread(ctx context.Context, t3 string) string {
+	if r.T3State == "" || !ValidT3ThreadID(t3) {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	query := "select json_extract(payload_json,'$.nativeThreadRef.nativeId') from orchestration_v2_projection_provider_threads where driver='codex' and thread_id='" + t3 + "'"
+	// #nosec G204 -- the pattern of a T3 thread id has no quotes.
+	raw, err := exec.CommandContext(ctx, sqliteCommand, "-readonly", r.T3State, query).Output()
+	if err != nil {
+		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			r.t3StateWarning.Do(func() {
+				slog.Warn("cannot read the thread records of T3 Code, so Codex threads that start together may join only when they call a tool", "path", r.T3State, "error", err)
+			})
+		}
+		return ""
+	}
+	if id := strings.TrimSpace(string(raw)); canonicalUUID(id) {
+		return id
+	}
+	return ""
 }
 
 // T3 reports whether T3 Code started the pipe's Codex.
@@ -417,9 +456,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 			launch, _ := r.managed(lock.id)
 			return launch != ""
 		})
-		if r.CodexResume != nil {
-			previous.home, previous.id = r.CodexResume(p.t3)
-		}
+		previous = r.lastThread(ctx, p.t3, candidates)
 	}
 	r.mu.Lock()
 	if p.undecided && locks.match("", id).id != "" && id != "" {

@@ -23,6 +23,7 @@ type Config struct {
 	CodexHomes       []string
 	CodexBin         string
 	T3Bin            string
+	T3Home           string
 	ExcludeRoots     []string
 	MachineName      string
 	HubURL           string
@@ -138,6 +139,14 @@ func (f *Flags) Resolve() (Config, error) {
 	}
 	if c.T3Bin, err = command(f.t3Bin); err != nil {
 		return Config{}, fmt.Errorf("t3-bin: %w", err)
+	}
+	// The t3 CLI reads the same variable, so both use one data directory.
+	home := os.Getenv("T3CODE_HOME")
+	if !filepath.IsAbs(home) {
+		home = "~/.t3"
+	}
+	if c.T3Home, err = absolute(home); err != nil {
+		return Config{}, fmt.Errorf("t3 home: %w", err)
 	}
 	if c.AgyBin, err = command(f.agyBin); err != nil {
 		return Config{}, fmt.Errorf("agy-bin: %w", err)
