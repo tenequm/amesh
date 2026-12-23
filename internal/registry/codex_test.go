@@ -531,14 +531,103 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		want(t, first, "", one)
 		want(t, second, "", two)
 	})
+	t.Run("lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		unbound(t, p)
+		one := h.lock()
+		unbound(t, p)
+		want(t, p, "", one)
+	})
+	t.Run("another thread's lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		two := h.lock()
+		unbound(t, first)
+		second := h.open("two")
+		unbound(t, first)
+		one := h.lock()
+		unbound(t, first)
+		want(t, first, "", one)
+		want(t, second, "", two)
+	})
+	t.Run("two pipes before their locks", func(t *testing.T) {
+		h := start(t)
+		first, second := h.open("one"), h.open("two")
+		two := h.lock()
+		for range 2 {
+			unbound(t, first)
+			unbound(t, second)
+		}
+		one := h.lock()
+		want(t, second, two, two)
+		unbound(t, first)
+		want(t, first, one, one)
+	})
+	t.Run("resumed among locks after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		one := h.lock()
+		h.lock()
+		unbound(t, p)
+		h.CodexResume = func(string) (string, string) { return h.home, one }
+		want(t, p, "", one)
+	})
+	t.Run("agent lock after the pipe", func(t *testing.T) {
+		h := start(t)
+		p := h.open("one")
+		agent := h.lock()
+		h.CodexManaged = func(id string) (string, string) {
+			if id == agent {
+				return "launch", h.home
+			}
+			return "", ""
+		}
+		unbound(t, p)
+		one := h.lock()
+		unbound(t, p)
+		want(t, p, "", one)
+	})
+	t.Run("unreadable state", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		db := filepath.Join(h.home, stateDB)
+		if err := os.WriteFile(db, []byte("not a database, so every query of it fails"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := h.open("one")
+		unbound(t, p)
+		if err := os.Remove(db); err != nil {
+			t.Fatal(err)
+		}
+		want(t, p, "", one)
+	})
 	t.Run("subagent", func(t *testing.T) {
 		h := start(t)
 		one := h.lock()
 		first := h.open("one")
 		h.CodexResume = func(string) (string, string) { return h.home, one }
 		h.lock()
-		unbound(t, h.open("one"))
+		second := h.open("one")
+		unbound(t, second)
 		want(t, first, "", one)
+		first.Close()
+		checked := second.checked
+		unbound(t, second)
+		if second.checked != checked {
+			t.Fatal("probed the locks for a pipe that only a call can identify")
+		}
+	})
+	t.Run("subagent beside an unidentified pipe", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		second := h.open("one")
+		one := h.lock()
+		second.Close()
+		for range 2 {
+			unbound(t, first)
+		}
+		want(t, first, one, one)
 	})
 	t.Run("replaced thread", func(t *testing.T) {
 		h := start(t)

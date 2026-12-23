@@ -309,6 +309,145 @@ func TestLaunchedCodexPipe(t *testing.T) {
 	}
 }
 
+func TestJoinT3(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	run := func(ctx context.Context, errs ...error) (int, time.Duration) {
+		calls, start := 0, time.Now()
+		joinT3(ctx, log, os.ErrNotExist, func() error {
+			err := errs[min(calls, len(errs)-1)]
+			calls++
+			return err
+		})
+		return calls, time.Since(start)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		if calls, took := run(t.Context(), os.ErrNotExist, errors.New("taken"), nil); calls != 3 || took != 7*joinRetry {
+			t.Fatal("wrong retries", calls, took)
+		}
+		if calls, _ := run(t.Context(), os.ErrPermission); calls != 1 {
+			t.Fatal("retried a subagent", calls)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		if calls, took := run(ctx, os.ErrNotExist); calls != 9 || took != time.Minute {
+			t.Fatal("wrong backoff", calls, took)
+		}
+	})
+}
+
+type closerFunc func()
+
+func (f closerFunc) Close() error { f(); return nil }
+
+type lateMesh struct {
+	meshService
+	refused          atomic.Bool
+	admitted, closed chan registry.Session
+}
+
+func (*lateMesh) SpawnEnabled() bool { return false }
+
+func (m *lateMesh) Connect(_ context.Context, s registry.Session) (io.Closer, error) {
+	if !m.refused.Swap(true) {
+		return nil, errors.New("T3 thread already hosted by another session")
+	}
+	m.admitted <- s
+	return closerFunc(func() { m.closed <- s }), nil
+}
+
+// A T3 thread that never calls a tool joins once its lock appears and the mesh accepts it, and leaves with its pipe.
+func TestT3PipeJoinsWithoutCall(t *testing.T) {
+	const thread, t3, socket = "00000000-0000-4000-8000-000000000001", "mcp:00000000-0000-4000-8000-000000000002", "late.sock"
+	const child = "AMESH_TEST_LATE_PIPE"
+	if os.Getenv(child) != "" {
+		conn, err := dialPipe(t.Context(), socket, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		fmt.Println("connected")
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	dir, home := t.TempDir(), t.TempDir()
+	t.Chdir(dir)
+	locks := filepath.Join(home, "thread-writer-locks")
+	if err := os.Mkdir(locks, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Create(filepath.Join(locks, thread+".lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	mesh := &lateMesh{admitted: make(chan registry.Session, 1), closed: make(chan registry.Session, 1)}
+	d := daemon{ctx: t.Context(), registry: registry.New(nil, home), mesh: mesh, lane: admissionLane{}, pipes: make(map[*registration]struct{})}
+	server := http.Server{ConnContext: connContext, ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(d.upgrade)}
+	ln, err := listen(t.Context(), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close(); <-stopped; d.work.Wait() })
+
+	// The shell stands in for T3 Code's app-server: it has the arguments, holds the lock file and starts the pipe.
+	if err = os.WriteFile("app-server", []byte("\"$AMESH_TEST_BINARY\" '-test.run=^TestT3PipeJoinsWithoutCall$'\nexit $?\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host := exec.CommandContext(t.Context(), "/bin/sh", "app-server", "-c", "thread_unload_delay_secs=0")
+	host.Env = append(os.Environ(), child+"=1", "AMESH_TEST_BINARY="+os.Args[0], "T3CODE_THREAD_ID="+t3, "GORACE=atexit_sleep_ms=0")
+	host.ExtraFiles = []*os.File{lock}
+	in, err := host.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := host.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if line, e := bufio.NewReader(out).ReadString('\n'); e != nil || line != "connected\n" {
+		t.Fatal("pipe did not open", line, e)
+	}
+	if len(mesh.admitted) != 0 || mesh.refused.Load() {
+		t.Fatal("joined without a lock")
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	wait := func(c chan registry.Session, what string) registry.Session {
+		t.Helper()
+		select {
+		case s := <-c:
+			return s
+		case <-time.After(30 * time.Second):
+			t.Fatal(what)
+			return registry.Session{}
+		}
+	}
+	s := wait(mesh.admitted, "never joined")
+	if s.SessionID != thread || s.T3ThreadID != t3 {
+		t.Fatal("wrong session", s)
+	}
+	d.mu.Lock()
+	for reg := range d.pipes {
+		if reg.key != s.Key {
+			t.Error("status does not know the joined pipe", reg.key)
+		}
+	}
+	d.mu.Unlock()
+	_ = in.Close()
+	if got := wait(mesh.closed, "member kept after its pipe closed"); got.Key != s.Key {
+		t.Fatal("released another member", got)
+	}
+	if err = host.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPipeT3ThreadFallsBackForOlderDaemon(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("T3CODE_THREAD_ID", "mcp:00000000-0000-4000-8000-000000000001")
