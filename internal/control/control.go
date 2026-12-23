@@ -334,6 +334,9 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "cannot register session", http.StatusServiceUnavailable)
 		return
 	}
+	// Deferred before the member's close, so a stopping daemon keeps its state open until that close is saved.
+	d.work.Add(1)
+	defer d.work.Done()
 	var bindMu sync.Mutex
 	closed := false
 	defer func() {
@@ -344,8 +347,6 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			_ = handle.Close()
 		}
 	}()
-	d.work.Add(1)
-	defer d.work.Done()
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return
