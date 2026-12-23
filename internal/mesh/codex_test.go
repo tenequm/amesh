@@ -85,7 +85,7 @@ func TestCodexLocalHopsAndReplyAttribution(t *testing.T) {
 	}
 	<-lines
 	hash := sha256.Sum256([]byte(record.text))
-	b.completedThread(thread.SessionID, hash, "second reply")
+	b.completedThread(thread, hash, "second reply")
 	if b.links[first].answer != "" {
 		t.Fatal("explicit reply did not suppress fallback")
 	}
@@ -107,7 +107,7 @@ func TestCodexLocalHopsAndReplyAttribution(t *testing.T) {
 	if e != nil || !res.Accepted {
 		t.Fatal(res, e)
 	}
-	b.completedThread(thread.SessionID, sha256.Sum256([]byte(record.text)), "fallback")
+	b.completedThread(thread, sha256.Sum256([]byte(record.text)), "fallback")
 	b.flushThreadReplies(t.Context())
 	<-lines
 	if e = b.HumanTurn(t.Context(), thread); e != nil || b.localHops[pair] != 2 {
@@ -228,12 +228,12 @@ func TestCodexFallbackAnswerIsNotAnsweredAgain(t *testing.T) {
 	if firstApp.writes != 0 || secondApp.writes != 1 || secondApp.thread != second.SessionID {
 		t.Fatal("message delivered to wrong home")
 	}
-	b.completedThread(second.SessionID, sha256.Sum256([]byte(secondApp.text)), "pong")
+	b.completedThread(second, sha256.Sum256([]byte(secondApp.text)), "pong")
 	b.flushThreadReplies(t.Context())
 	if firstApp.writes != 1 || firstApp.thread != first.SessionID {
 		t.Fatal("final answer did not return to the sender")
 	}
-	b.completedThread(first.SessionID, sha256.Sum256([]byte(firstApp.text)), "pong again")
+	b.completedThread(first, sha256.Sum256([]byte(firstApp.text)), "pong again")
 	b.flushThreadReplies(t.Context())
 	if secondApp.writes != 1 {
 		t.Fatal("a fallback answer was answered automatically")
@@ -296,5 +296,156 @@ func TestWarnMissingCodexTools(t *testing.T) {
 	cfg.CodexHomes = append(cfg.CodexHomes, t.TempDir())
 	if missing := warnMissingCodexTools(cfg); !slices.Equal(missing, []string{"sqlite3", "codex"}) {
 		t.Fatal(missing)
+	}
+}
+
+func TestCodexT3WakeResumeAndReplies(t *testing.T) {
+	ctx := t.Context()
+	b, r := fixture(t, map[string]http.HandlerFunc{})
+	b.client = hub.New(config.Config{})
+	b.cfg.T3Bin = fakeT3(t)
+	thread := registry.Session{Codex: true, ConfigDir: "/example/codex", Entrypoint: "codex", T3ThreadID: "thread-one", PID: 50, ProcStart: "start", SessionID: uuid.NewString(), Name: "worker", Project: "demo", Status: "busy"}
+	b.cfg.CodexHomes = []string{thread.ConfigDir}
+	app := new(threadRecorder)
+	b.threads[thread.ConfigDir] = app
+	sender := testSession()
+	inbox, lines, err := relaytest.Inbox(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.SocketPath = inbox
+	*r = testRegistry{sender, thread}
+	p, err := b.Connect(ctx, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	first, err := b.Connect(ctx, thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := thread.MeshKey()
+	raw := thread
+	raw.T3ThreadID = ""
+	if b.SessionKey(raw) != key {
+		t.Fatal("lost the binding on a registry lookup")
+	}
+	raw.SessionID = uuid.NewString()
+	if b.SessionKey(raw) != raw.MeshKey() {
+		t.Fatal("an unrelated Codex thread inherited the binding")
+	}
+	raw.T3ThreadID = thread.T3ThreadID
+	raw.PID++
+	if _, e := b.Connect(ctx, raw); e == nil {
+		t.Fatal("a second thread took over the running holder")
+	}
+	pair := [2]string{sender.MeshKey(), key}
+	slices.Sort(pair[:])
+	dir := filepath.Dir(b.cfg.T3Bin)
+	check := func(status contract.PeerStatus) {
+		t.Helper()
+		out, e := b.ListPeers(ctx, sender, "", false)
+		if e != nil || len(out.Peers) != 1 || out.Peers[0].Name != "worker@demo:mac" || out.Peers[0].Kind != contract.KindCodex || out.Peers[0].Status != status {
+			t.Fatal("directory", out, e)
+		}
+	}
+	send := func() (string, [32]byte) {
+		t.Helper()
+		res, e := b.SendMessage(ctx, sender, mcpserver.SendArgs{To: "worker@demo:mac", Message: "ping"})
+		if e != nil || !res.Accepted || app.writes != 0 {
+			t.Fatal("wrong delivery route", res, e)
+		}
+		raw, e := os.ReadFile(filepath.Join(dir, "stdin"))
+		if e != nil || !strings.Contains(string(raw), `reply_to="`+value(res.ID)+`"`) || !strings.Contains(string(raw), "Message "+value(res.ID)) {
+			t.Fatal("missing message identity", e)
+		}
+		return value(res.ID), sha256.Sum256(raw)
+	}
+	check("busy")
+	_, hash := send()
+	b.completedThread(thread, hash, "answer")
+	b.flushThreadReplies(ctx)
+	if b.localHops[pair] != 2 {
+		t.Fatal("running thread did not return its final answer")
+	}
+	<-lines
+	_ = first.Close()
+	*r = testRegistry{sender}
+	check("idle")
+	if err = b.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	idle := b.members[key].idleSince
+	if idle.IsZero() || b.localHops[pair] != 2 {
+		t.Fatal("missing idle deadline or lost hops")
+	}
+	id, hash := send()
+	thread.PID++
+	thread.SessionID = uuid.NewString()
+	thread.Name = "changed"
+	*r = testRegistry{sender, thread}
+	second, err := b.Connect(ctx, thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = b.reconcile(ctx); err != nil || !b.members[key].idleSince.IsZero() || b.localHops[pair] != 3 {
+		t.Fatal("reattach lost the conversation", err)
+	}
+	check("busy")
+	res, err := b.SendMessage(ctx, thread, mcpserver.SendArgs{To: b.members[sender.MeshKey()].address, Message: "reply", ReplyTo: &id})
+	if err != nil || !res.Accepted {
+		t.Fatal(res, err)
+	}
+	<-lines
+	b.completedThread(thread, hash, "duplicate")
+	b.flushThreadReplies(ctx)
+	if b.localHops[pair] != 4 {
+		t.Fatal("explicit reply did not suppress fallback")
+	}
+	thread.HumanTurn = "turn"
+	if err = b.HumanTurn(ctx, thread); err != nil || b.localHops[pair] != 0 {
+		t.Fatal("human turn did not reset hops", err)
+	}
+	_ = second.Close()
+	*r = testRegistry{sender}
+	if err = b.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	idle = b.members[key].idleSince
+	if err = b.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.store.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	b.members = map[string]member{}
+	if err = b.restore(ctx); err != nil || !b.members[key].idleSince.Equal(idle) {
+		t.Fatal("restore lost deadline", err)
+	}
+	check("idle")
+	_, hash = send()
+	thread.PID++
+	*r = testRegistry{sender, thread}
+	third, err := b.Connect(ctx, thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = third.Close()
+	*r = testRegistry{sender}
+	b.completedThread(thread, hash, "awake")
+	b.flushThreadReplies(ctx)
+	if b.localHops[pair] != 2 {
+		t.Fatal("idle wake lost final answer")
+	}
+	<-lines
+	argv, err := os.ReadFile(filepath.Join(dir, "argv"))
+	if err != nil || string(argv) != strings.Repeat(t3ShowArgs+t3SendArgs, 3) {
+		t.Fatal("expected one T3 write per message", err)
+	}
+	m := b.members[key]
+	m.idleSince = time.Now().Add(-t3IdleTTL)
+	b.members[key] = m
+	if err = b.reconcile(ctx); err != nil || len(b.members) != 1 || b.localHops[pair] != 0 {
+		t.Fatal("expired member or hops retained", err)
 	}
 }

@@ -264,7 +264,7 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if parent == "" {
-		codex = d.registry.OpenCodexPipe(r.Context(), pid)
+		codex = d.registry.OpenCodexPipe(r.Context(), pid, r.URL.Query().Get("t3Thread"))
 	}
 	var s registry.Session
 	if codex != nil {
@@ -401,7 +401,10 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 			d.mu.Lock()
 			reg.key = current.Key
 			d.mu.Unlock()
-			if meta.Turn != "" && meta.Trigger == "user" && meta.Message == "" {
+			// T3 sender notes are visible only in the rollout, not in tool metadata.
+			if current.T3ThreadID != "" {
+				_ = d.mesh.HumanTurn(ctx, current)
+			} else if meta.Turn != "" && meta.Trigger == "user" && meta.Message == "" {
 				current.HumanTurn = meta.Turn
 				_ = d.mesh.HumanTurn(ctx, current)
 			}

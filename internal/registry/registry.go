@@ -111,7 +111,8 @@ type Registry struct {
 	agentPipes       map[*CodexPipe]bool
 	pipeOrder        uint64
 	CodexStatus      func(home, thread string) string
-	CodexComplete    func(string, [32]byte, string)
+	CodexComplete    func(Session, [32]byte, string)
+	CodexResume      func(t3 string) (home, thread string)
 	CodexLaunch      func(string) (Session, bool)
 	CodexManaged     func(thread string) (launch, folder string)
 	scanMu           sync.Mutex
@@ -161,11 +162,30 @@ func (r *Registry) Resolve(ctx context.Context, pid int) (Session, error) {
 	return Session{}, errNoSession
 }
 
-// Nested reports whether pid runs under another Claude Code or agy session, whose environment it inherits.
+// Nested reports whether pid inherits its environment from another session.
 func (r *Registry) Nested(ctx context.Context, pid int) (bool, error) {
 	parent, _, err := r.lookup(pid)
 	if err != nil {
 		return false, err
+	}
+	// A Codex pipe is a sibling of the shell that launched the nested process.
+	r.mu.Lock()
+	hosts := make(map[int]bool)
+	for _, p := range r.codex {
+		hosts[p.parent] = true
+	}
+	for p := range r.agentPipes {
+		hosts[p.parent] = true
+	}
+	r.mu.Unlock()
+	for ancestor := parent; ancestor > 1 && len(hosts) > 0; {
+		if hosts[ancestor] {
+			return true, nil
+		}
+		ancestor, _, err = r.lookup(ancestor)
+		if err != nil {
+			return false, err
+		}
 	}
 	_, err = r.Resolve(ctx, parent)
 	if errors.Is(err, os.ErrNotExist) {

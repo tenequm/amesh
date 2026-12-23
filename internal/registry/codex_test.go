@@ -47,7 +47,7 @@ func TestCodexPipeRequiresHeldLockAndNewestSibling(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
-		p := r.OpenCodexPipe(t.Context(), cmd.Process.Pid)
+		p := r.OpenCodexPipe(t.Context(), cmd.Process.Pid, "")
 		if p == nil {
 			t.Fatal("parent lock not recognized")
 		}
@@ -162,7 +162,7 @@ func TestOwnerPipeBesideLaunchedThread(t *testing.T) {
 		return cmd.Process.Pid
 	}
 	open := func() *CodexPipe {
-		p := r.OpenCodexPipe(t.Context(), child())
+		p := r.OpenCodexPipe(t.Context(), child(), "")
 		if p == nil {
 			t.Fatal("parent lock not recognized")
 		}
@@ -222,8 +222,8 @@ func TestCodexRolloutMatchesDedicatedPeerTurn(t *testing.T) {
 			const thread = "thread"
 			const input = "<cross-session-message>\nhello\n</cross-session-message>"
 			received := false
-			p := CodexPipe{registry: &Registry{CodexComplete: func(id string, hash [32]byte, answer string) {
-				received = id == thread && hash == sha256.Sum256([]byte(input)) && answer == "reply"
+			p := CodexPipe{registry: &Registry{CodexComplete: func(s Session, hash [32]byte, answer string) {
+				received = s.SessionID == thread && s.T3ThreadID == "" && hash == sha256.Sum256([]byte(input)) && answer == "reply"
 			}}}
 			emit := func(kind string, payload any) {
 				line, err := json.Marshal(map[string]any{"timestamp": time.Now(), "type": kind, "payload": payload})
@@ -244,6 +244,191 @@ func TestCodexRolloutMatchesDedicatedPeerTurn(t *testing.T) {
 			emit("event_msg", map[string]string{"type": "task_complete", "turn_id": "turn", "last_agent_message": "reply"})
 			if p.status != "idle" || received != tc.complete {
 				t.Fatal("completion", p.status, received)
+			}
+		})
+	}
+}
+
+func TestCodexT3SharedHostResume(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, writerLocks)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := New(nil, home)
+	r.command = func(pid int) (string, []string, error) {
+		if pid == os.Getpid() {
+			return "/bin/codex", []string{"app-server", "-c", "thread_unload_delay_secs=0"}, nil
+		}
+		return "/bin/other", nil, nil
+	}
+	lock := func(id string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, id+".lock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(t3 string) *CodexPipe {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "sleep", "300")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+		p := r.OpenCodexPipe(t.Context(), cmd.Process.Pid, t3)
+		if p == nil {
+			t.Fatal("missing pipe", t3)
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	one, two := uuid.NewString(), uuid.NewString()
+	first := open("one")
+	if _, err := first.Session(t.Context(), ""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("joined before acquiring a writer lock", err)
+	}
+	lock(one)
+	if _, err := first.Session(t.Context(), one); err != nil {
+		t.Fatal(err)
+	}
+	first.Close()
+	lock(two)
+	resumed := open("one")
+	if _, err := resumed.Session(t.Context(), ""); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("guessed among locks", err)
+	}
+	other := open("two")
+	if _, err := other.Session(t.Context(), two); err != nil {
+		t.Fatal(err)
+	}
+	got, err := resumed.Session(t.Context(), one)
+	if err != nil || got.SessionID != one || got.T3ThreadID != "one" {
+		t.Fatal("resumed caller hidden by newer sibling", got, err)
+	}
+	if _, err = resumed.Session(t.Context(), two); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("pipe switched to its sibling", err)
+	}
+	got, err = other.Session(t.Context(), two)
+	if err != nil || got.T3ThreadID != "two" {
+		t.Fatal("other caller lost", got, err)
+	}
+	live, err := r.Snapshot(t.Context())
+	if err != nil || len(live.Sessions) != 2 {
+		t.Fatal("expected both T3 threads", live, err)
+	}
+	resumed.Close()
+	r.CodexResume = func(t3 string) (string, string) {
+		if t3 != "one" {
+			t.Fatal("wrong T3 thread")
+		}
+		return home, one
+	}
+	again := open("one")
+	if s, e := again.Session(t.Context(), ""); e != nil || s.T3ThreadID != "one" || s.SessionID != one {
+		t.Fatal("did not recover the known binding before the first tool call", s, e)
+	}
+}
+
+func TestCodexT3Host(t *testing.T) {
+	r := New(nil)
+	r.lookup = func(pid int) (int, string, error) { return pid - 1, "start", nil }
+	args := []string{"exec"}
+	r.command = func(pid int) (string, []string, error) {
+		if pid == 10 {
+			return "/bin/codex", args, nil
+		}
+		return "/bin/other", nil, nil
+	}
+	if r.t3CodexHost(t.Context(), 10) {
+		t.Fatal("terminal inherited T3 identity")
+	}
+	args = []string{"app-server", "-c", "thread_unload_delay_secs=0"}
+	if !r.t3CodexHost(t.Context(), 10) {
+		t.Fatal("top-level app-server refused")
+	}
+	r.codex[20] = &CodexPipe{parent: 8}
+	if r.t3CodexHost(t.Context(), 10) {
+		t.Fatal("nested app-server inherited T3 identity")
+	}
+	delete(r.codex, 20)
+	r.agentPipes[&CodexPipe{parent: 8}] = true
+	if r.t3CodexHost(t.Context(), 10) {
+		t.Fatal("agent child inherited T3 identity")
+	}
+}
+
+func TestCodexT3PromptBeforePipe(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, "sessions", "rollout-one.jsonl")
+	p := CodexPipe{t3: "thread-one", rollout: file, opened: time.Now()}
+	const prompt = `{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn","turn_attribution":{"turn_trigger":"user"}}}
+{"type":"response_item","payload":{"role":"user","content":[{"text":"continue"}]}}
+`
+	const done = `{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn"}}
+`
+	if err := os.WriteFile(file, []byte(prompt+done), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.readStatus(t.Context(), home, "one")
+	if p.human != "" {
+		t.Fatal("replayed completed human turn")
+	}
+	if err := os.WriteFile(file, []byte(prompt+done+prompt), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.readStatus(t.Context(), home, "one")
+	if p.human != "turn" {
+		t.Fatal("missed human turn on resume")
+	}
+}
+
+func TestCodexT3Turns(t *testing.T) {
+	const input = "<cross-session-message>\nping\n</cross-session-message>"
+	const note = "[T3 Code: sent by another thread.]\n\n"
+	for _, tc := range []struct {
+		name, trigger, prompt string
+		human, reply, steer   bool
+	}{
+		{"human", "user", "continue", true, false, false},
+		{"sender", "user", note + "continue", false, false, false},
+		{"peer", "agent", note + input, false, true, false},
+		{"user trigger", "user", note + input, false, true, false},
+		{"unprefixed envelope", "user", input, false, true, false},
+		{"steer", "agent", note + input, false, false, true},
+		{"handoff", "user", "history\n\nUser message:\n" + note + input, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := 0
+			p := CodexPipe{t3: "thread-one", registry: &Registry{CodexComplete: func(s Session, digest [32]byte, answer string) {
+				if s.T3ThreadID != "thread-one" || digest != sha256.Sum256([]byte(input)) || answer != "answer" {
+					t.Fatal("wrong turn")
+				}
+				replies++
+			}}}
+			p.readEvent("one", []byte(`{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn","turn_attribution":{"turn_trigger":"`+tc.trigger+`"}}}`))
+			if p.human != "" {
+				t.Fatal("counted before seeing the prompt")
+			}
+			p.readEvent("one", []byte(`{"type":"response_item","payload":{"role":"user","content":[{"text":"# AGENTS.md instructions for /work"},{"text":"<environment_context>"}]}}`))
+			prompt := func(text string) {
+				raw, _ := json.Marshal(text)
+				p.readEvent("one", []byte(`{"type":"response_item","payload":{"role":"user","content":[{"text":`+string(raw)+`}]}}`))
+			}
+			prompt(tc.prompt)
+			if tc.steer {
+				prompt("follow up")
+			}
+			p.readEvent("one", []byte(`{"type":"event_msg","payload":{"type":"task_complete","turn_id":"turn","last_agent_message":"answer"}}`))
+			if (p.human == "turn") != tc.human || (replies == 1) != tc.reply {
+				t.Fatal("human", p.human, "replies", replies)
 			}
 		})
 	}

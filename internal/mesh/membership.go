@@ -30,7 +30,16 @@ type member struct {
 }
 
 func (b *Backend) eligible(s registry.Session) bool {
-	return !s.MeshExcluded(b.cfg.ExcludeRoots) && (s.T3ThreadID == "" || s.Agy || slices.Contains(b.cfg.ClaudeConfigDirs, s.ConfigDir))
+	if s.MeshExcluded(b.cfg.ExcludeRoots) {
+		return false
+	}
+	if s.T3ThreadID == "" || s.Agy {
+		return true
+	}
+	if s.Codex {
+		return s.SessionID != "" && slices.Contains(b.cfg.CodexHomes, s.ConfigDir)
+	}
+	return slices.Contains(b.cfg.ClaudeConfigDirs, s.ConfigDir)
 }
 
 func (b *Backend) member(key string) (member, bool) {
@@ -56,10 +65,19 @@ func (b *Backend) IsMember(key registry.Key) bool {
 
 // Only the process admitted by the pipe can use its reported thread identity.
 func (m member) bindProcess(s registry.Session) registry.Session {
-	if m.session.LaunchSession != "" && s.Key == m.session.Key && s.ConfigDir == m.session.ConfigDir {
+	if s.Key != m.session.Key || s.ConfigDir != m.session.ConfigDir {
+		return s
+	}
+	if s.Codex || m.session.Codex {
+		if s.Codex && m.session.Codex && m.pipes > 0 && s.SessionID == m.session.SessionID && s.LaunchSession == "" {
+			s.T3ThreadID = m.session.T3ThreadID
+		}
+		return s
+	}
+	if m.session.LaunchSession != "" {
 		s.LaunchSession = m.session.LaunchSession
 	}
-	if m.session.T3ThreadID != "" && s.Key == m.session.Key && s.Entrypoint == registry.T3Entrypoint && s.ConfigDir == m.session.ConfigDir {
+	if m.session.T3ThreadID != "" && s.Entrypoint == registry.T3Entrypoint {
 		s.T3ThreadID = m.session.T3ThreadID
 	}
 	return s
@@ -82,12 +100,11 @@ func (b *Backend) boundSessionLocked(s registry.Session) registry.Session {
 			return s
 		}
 	}
-	if s.Codex {
-		return s
-	}
 	for _, m := range b.members {
 		if m.session.Key == s.Key && (m.session.T3ThreadID != "" || m.session.LaunchSession != "") {
-			return m.bindProcess(s)
+			if bound := m.bindProcess(s); bound != s {
+				return bound
+			}
 		}
 	}
 	return s
@@ -197,7 +214,7 @@ func (b *Backend) restore(ctx context.Context) error {
 			m.session = registry.Session{
 				Key: key, T3ThreadID: row.T3.ID, CWD: row.T3.CWD, ConfigDir: row.ConfigDir,
 				SessionID: req.SessionID, Name: req.Name, Project: req.Project, NameSource: req.NameSource,
-				Entrypoint: req.Entrypoint, Version: req.ClaudeCode, StartedAt: req.StartedAt, Agy: req.Agy,
+				Entrypoint: req.Entrypoint, Version: req.ClaudeCode, StartedAt: req.StartedAt, Agy: req.Agy, Codex: row.ThreadID != "",
 			}
 			if current := m.bindProcess(s); ok && current.T3ThreadID != "" {
 				m.session = current
@@ -264,7 +281,7 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 			return nil, errors.New("agent already ended")
 		}
 	}
-	if s.Entrypoint == registry.T3Entrypoint {
+	if s.Entrypoint == registry.T3Entrypoint || s.Codex {
 		bound := b.boundSessionLocked(s)
 		if s.T3ThreadID != "" && bound.T3ThreadID != s.T3ThreadID {
 			return nil, errors.New("conflicting T3 thread id for process")
@@ -273,10 +290,16 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
-	if s.T3ThreadID != "" && !s.Agy && !m.session.Agy && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
-		// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
-		// Only T3 Code starts agy with a thread's arguments, so there the newest process takes it.
+	// Resolving a Codex pipe calls back into the mesh. Its writer owns the binding until close.
+	if s.T3ThreadID != "" && m.session.Codex && m.pipes > 0 && (!s.Codex || s.SessionID != m.session.SessionID || s.ConfigDir != m.session.ConfigDir) {
+		return nil, errors.New("T3 thread already hosted by another Codex pipe")
+	}
+	if s.T3ThreadID != "" && !s.Agy && !m.session.Agy && !m.session.Codex && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
+		// A reparented session passes the ancestry check, so a running Claude holder keeps the thread.
 		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
+			if s.Codex {
+				return nil, errors.New("T3 thread already hosted by another process")
+			}
 			s.T3ThreadID = ""
 			key = s.MeshKey()
 			m = b.members[key]
@@ -321,7 +344,15 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 		}
 		v.pipes--
 		if s.Codex && v.pipes == 0 {
-			v.hosted = false
+			if s.T3ThreadID == "" {
+				v.hosted = false
+			} else {
+				v.statusChanged = status(v.session) != contract.PeerStatusIdle
+				v.markIdle()
+				if err := b.persist(key, v); err != nil {
+					slog.Warn("saving idle T3 thread failed", "error", err)
+				}
+			}
 		}
 		b.members[key] = v
 		b.mu.Unlock()
@@ -498,7 +529,7 @@ func (b *Backend) reconcile(ctx context.Context) error {
 			continue
 		}
 		m := obs.member
-		if m.session.Agy && !m.hosted {
+		if (m.session.Agy || m.session.Codex && m.session.T3ThreadID != "") && !m.hosted {
 			b.releaseNative(key)
 		}
 		changed = changed || obs.heartbeat
@@ -590,7 +621,7 @@ func (b *Backend) refreshMember(key string, byKey map[registry.Key]registry.Sess
 	}
 	s, found := byKey[m.session.Key]
 	s = m.bindProcess(s)
-	found = found && s.MeshKey() == key
+	found = found && s.MeshKey() == key && (!m.session.Codex || m.session.T3ThreadID == "" || m.pipes > 0)
 	if !found && live.Unavailable(m.session) && m.withinIdleTTL() {
 		return nil, nil
 	}

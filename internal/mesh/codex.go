@@ -81,11 +81,11 @@ func (b *Backend) reply(ctx context.Context, s registry.Session, args mcpserver.
 	return l, true
 }
 
-func (b *Backend) completedThread(thread string, input [32]byte, answer string) {
-	key := (registry.Session{Codex: true, SessionID: thread}).MeshKey()
+func (b *Backend) completedThread(s registry.Session, input [32]byte, answer string) {
+	key := s.MeshKey()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if _, managed := b.managedLaunchLocked(thread); managed {
+	if _, managed := b.managedLaunchLocked(s.SessionID); managed {
 		return
 	}
 	for id, l := range b.links {
@@ -111,7 +111,7 @@ func (b *Backend) flushThreadReplies(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	for id, l := range replies {
-		s, live, err := b.liveSession(ctx, l.receiver)
+		s, live, err := b.targetSession(ctx, l.receiver)
 		if err == nil && live {
 			_, _ = b.SendMessage(context.WithValue(ctx, fallbackReply{}, true), s, mcpserver.SendArgs{To: l.address, Message: l.answer, ReplyTo: &id})
 		}
@@ -134,7 +134,7 @@ func (b *Backend) writeThread(ctx context.Context, s registry.Session, d relay.D
 
 func (b *Backend) deliverThread(ctx context.Context, s registry.Session, d relay.Delivery) (bool, error) {
 	render := d.ThreadText
-	if viaT3(s) {
+	if viaT3(s) && !s.Codex {
 		render = d.NativeText
 	}
 	content, err := render()

@@ -244,6 +244,7 @@ func TestLaunchedCodexPipe(t *testing.T) {
 	const childDir = "AMESH_TEST_AGENT_DIR"
 	if dir := os.Getenv(childDir); dir != "" {
 		t.Chdir(dir)
+		t.Setenv("T3CODE_THREAD_ID", "inherited")
 		conn, err := dialPipe(t.Context(), socket, nil, false)
 		if err != nil {
 			t.Fatal(err)
@@ -950,7 +951,7 @@ func TestStatusCountsCodexPipeInSecondHome(t *testing.T) {
 	}
 	defer func() { _ = child.Process.Kill(); _ = child.Wait() }()
 	sessions := registry.New(nil, homes...)
-	pipe := sessions.OpenCodexPipe(t.Context(), child.Process.Pid)
+	pipe := sessions.OpenCodexPipe(t.Context(), child.Process.Pid, "")
 	if pipe == nil {
 		t.Fatal("missing Codex pipe")
 	}
