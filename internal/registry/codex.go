@@ -57,6 +57,7 @@ type CodexPipe struct {
 	cwd                   string
 	thread                threadLock
 	proven                bool
+	recorded              bool // T3 Code's record names the thread
 	rollout, turn, status string
 	opened                time.Time
 	human, trigger        string
@@ -267,8 +268,9 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 	maps.DeleteFunc(launches, func(_ string, here bool) bool { return !here })
 	undecided := r.unmarked(ctx, parent, launches)
 	var previous threadLock
+	var recorded bool
 	if t3 != "" {
-		previous = r.lastThread(ctx, t3, candidates)
+		previous, recorded = r.lastThread(ctx, t3, candidates)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -280,7 +282,7 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 		return p
 	}
 	if t3 != "" {
-		p.infer(candidates, previous, nil)
+		p.infer(candidates, previous, recorded, nil)
 		r.codex[pid] = p
 		return p
 	}
@@ -302,50 +304,55 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 	return p
 }
 
-// lastThread names the Codex thread that T3 Code records for a T3 thread and the host holds, or else the one the mesh knew it by.
-func (r *Registry) lastThread(ctx context.Context, t3 string, locks threadLocks) threadLock {
-	if id := r.recordedThread(ctx, t3); id != "" {
+// lastThread names the Codex thread that T3 Code records for a T3 thread and the host holds, or else the one the mesh knew it by. The result says whether the record named it.
+func (r *Registry) lastThread(ctx context.Context, t3 string, locks threadLocks) (threadLock, bool) {
+	// A T3 thread keeps the records of Codex accounts and contexts it left, whose locks this host no longer holds.
+	held := make(threadLocks)
+	for _, id := range r.recordedThreads(ctx, t3) {
 		if lock := locks.match("", id); lock.id == id {
-			return lock
+			held[lock] = true
+		}
+	}
+	if len(held) == 1 {
+		for lock := range held {
+			return lock, true
 		}
 	}
 	var last threadLock
 	if r.CodexResume != nil {
 		last.home, last.id = r.CodexResume(t3)
 	}
-	return last
+	return last, false
 }
 
-// recordedThread reads T3 Code's own database, which is no public interface: any surprise leaves the thread to the locks.
-func (r *Registry) recordedThread(ctx context.Context, t3 string) string {
+// recordedThreads reads T3 Code's own database, which is no public interface: any surprise leaves the thread to the locks.
+func (r *Registry) recordedThreads(ctx context.Context, t3 string) []string {
 	if r.T3State == "" || !ValidT3ThreadID(t3) {
-		return ""
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
 	query := "select json_extract(payload_json,'$.nativeThreadRef.nativeId') from orchestration_v2_projection_provider_threads where driver='codex' and thread_id='" + t3 + "'"
-	// #nosec G204 -- the pattern of a T3 thread id has no quotes.
-	raw, err := exec.CommandContext(ctx, sqliteCommand, "-readonly", r.T3State, query).Output()
+	raw, err := querySQLite(ctx, "-list", r.T3State, query)
 	if err != nil {
-		if ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if ctx.Err() == nil {
 			r.t3StateWarning.Do(func() {
 				slog.Warn("cannot read the thread records of T3 Code, so Codex threads that start together may join only when they call a tool", "path", r.T3State, "error", err)
 			})
 		}
-		return ""
+		return nil
 	}
-	if id := strings.TrimSpace(string(raw)); canonicalUUID(id) {
-		return id
-	}
-	return ""
+	return strings.Fields(string(raw))
 }
 
 // T3 reports whether T3 Code started the pipe's Codex.
 func (p *CodexPipe) T3() bool { return p.t3 != "" }
 
 // infer names the thread of a T3 pipe from the locks its host holds. seen holds the locks of the probe before, or nil when the pipe opens.
+// recorded says that previous comes from T3 Code's record, which outweighs what another pipe took from the locks.
 // The caller holds the registry's mu.
-func (p *CodexPipe) infer(candidates threadLocks, previous threadLock, seen threadLocks) {
+func (p *CodexPipe) infer(candidates threadLocks, previous threadLock, recorded bool, seen threadLocks) {
+	guessed := func(sibling *CodexPipe) bool {
+		return recorded && sibling != p && sibling.thread == previous && sibling.t3 != "" && !sibling.proven && !sibling.recorded
+	}
 	unresolved := false
 	for _, sibling := range p.registry.codex {
 		if sibling == p {
@@ -358,6 +365,9 @@ func (p *CodexPipe) infer(candidates threadLocks, previous threadLock, seen thre
 			}
 			unresolved = unresolved || sibling.thread.id == ""
 		}
+		if guessed(sibling) {
+			continue
+		}
 		maps.DeleteFunc(candidates, func(lock threadLock, _ bool) bool {
 			return lock.id == sibling.thread.id && (sibling.t3 != p.t3 || sibling.thread.home != lock.home)
 		})
@@ -365,8 +375,17 @@ func (p *CodexPipe) infer(candidates threadLocks, previous threadLock, seen thre
 	if p.shared {
 		return
 	}
+	p.recorded = recorded
 	if candidates[previous] {
+		for _, sibling := range p.registry.codex {
+			if guessed(sibling) {
+				sibling.thread = threadLock{}
+			}
+		}
 		p.thread = previous
+		return
+	}
+	if recorded {
 		return
 	}
 	// Codex locks a thread before starting its pipe, so when the pipe opens, the only lock left over from other threads names this one.
@@ -449,6 +468,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	}
 	var candidates threadLocks
 	var previous threadLock
+	var recorded bool
 	if unnamed && seen != nil {
 		// The mesh callbacks take its lock, so they run before mu.
 		candidates = maps.Clone(locks)
@@ -456,7 +476,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 			launch, _ := r.managed(lock.id)
 			return launch != ""
 		})
-		previous = r.lastThread(ctx, p.t3, candidates)
+		previous, recorded = r.lastThread(ctx, p.t3, candidates)
 	}
 	r.mu.Lock()
 	if p.undecided && locks.match("", id).id != "" && id != "" {
@@ -468,7 +488,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		return Session{}, os.ErrNotExist
 	}
 	if candidates != nil && p.thread.id == "" {
-		p.infer(candidates, previous, seen)
+		p.infer(candidates, previous, recorded, seen)
 	}
 	if id != "" {
 		if p.proven && p.thread.id != id {
@@ -567,13 +587,22 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 	return s, nil
 }
 
-// queryThread returns nil without an error when the thread has no row yet.
-func queryThread(ctx context.Context, home, thread string) (*threadRow, error) {
+// querySQLite never writes, and skips the user's sqliterc, which can change the output.
+func querySQLite(ctx context.Context, mode, db, query string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
+	// #nosec G204 -- the queries hold only ids whose patterns have no quotes.
+	raw, err := exec.CommandContext(ctx, sqliteCommand, "-init", os.DevNull, "-readonly", mode, db, query).Output()
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok && len(exit.Stderr) > 0 {
+		err = fmt.Errorf("%w: %s", err, bytes.TrimSpace(exit.Stderr))
+	}
+	return raw, err
+}
+
+// queryThread returns nil without an error when the thread has no row yet.
+func queryThread(ctx context.Context, home, thread string) (*threadRow, error) {
 	query := "select name,title,cwd,rollout_path,created_at,thread_source from threads where id='" + thread + "'"
-	// #nosec G204 -- thread is a canonical UUID from a held writer lock.
-	raw, err := exec.CommandContext(ctx, sqliteCommand, "-readonly", "-json", filepath.Join(home, stateDB), query).Output()
+	raw, err := querySQLite(ctx, "-json", filepath.Join(home, stateDB), query)
 	if err != nil {
 		return nil, err
 	}

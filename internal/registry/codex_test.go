@@ -593,6 +593,54 @@ func TestCodexT3PipeBinding(t *testing.T) {
 		record(t, h, "one", "codex", current)
 		want(t, h.open("one"), "", current)
 	})
+	t.Run("records of a Codex account the thread left", func(t *testing.T) {
+		h := start(t)
+		one, two := h.lock(), h.lock()
+		record(t, h, "one", "codex", uuid.NewString(), "one", "codex", one, "two", "codex", two)
+		want(t, h.open("one"), "", one)
+	})
+	t.Run("recorded thread that another pipe took from the locks", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		two := h.lock()
+		unbound(t, first)
+		want(t, first, "", two)
+		one := h.lock()
+		record(t, h, "one", "codex", one, "two", "codex", two)
+		second := h.open("two")
+		want(t, second, "", two)
+		want(t, first, "", one)
+	})
+	t.Run("recorded thread that another pipe proved", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		first := h.open("one")
+		want(t, first, one, one)
+		h.lock()
+		record(t, h, "two", "codex", one)
+		second := h.open("two")
+		unbound(t, second)
+		want(t, first, "", one)
+	})
+	t.Run("record read with the user's sqliterc", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		h.lock()
+		record(t, h, "one", "codex", one)
+		// sqlite3 reads the first of these on macOS and may read only the second elsewhere.
+		config := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", config)
+		t.Setenv("HOME", config)
+		if err := os.Mkdir(filepath.Join(config, "sqlite3"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"sqlite3/sqliterc", ".sqliterc"} {
+			if err := os.WriteFile(filepath.Join(config, name), []byte(".headers on\n.timer on\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		want(t, h.open("one"), "", one)
+	})
 	t.Run("record without a lock", func(t *testing.T) {
 		h := start(t)
 		one := h.lock()

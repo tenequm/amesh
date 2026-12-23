@@ -77,6 +77,12 @@ func TestT3Bin(t *testing.T) {
 	if err != nil || c.T3Bin != "t3-preview" || c.T3Home != "/data/t3" {
 		t.Fatal(c.T3Bin, c.T3Home, err)
 	}
+	for value, want := range map[string]string{"": "/home/test/.t3", " ~/t3 ": "/home/test/t3", "relative": "/home/test/.t3"} {
+		t.Setenv("T3CODE_HOME", value)
+		if c, err = flags(t).Resolve(); err != nil || c.T3Home != want {
+			t.Fatal(value, c.T3Home, err)
+		}
+	}
 }
 
 func TestCodexHomes(t *testing.T) {
