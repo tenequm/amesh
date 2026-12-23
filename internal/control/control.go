@@ -305,6 +305,11 @@ func (d *daemon) upgrade(w http.ResponseWriter, r *http.Request) {
 	} else if parent != "" {
 		handle, err = d.lane.Connect(r.Context(), s, parent)
 	}
+	if err != nil && codex != nil && s.T3ThreadID != "" {
+		// T3 Code can start a thread's Codex while its previous session is still closing. Each call tries again.
+		log.Info("T3 thread not joined yet", "cause", err)
+		handle, err = nil, nil
+	}
 	if err != nil {
 		http.Error(w, "cannot register session", http.StatusServiceUnavailable)
 		return

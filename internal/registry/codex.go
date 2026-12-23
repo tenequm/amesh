@@ -54,6 +54,7 @@ type CodexPipe struct {
 	order                 uint64
 	cwd                   string
 	thread                threadLock
+	proven                bool
 	rollout, turn, status string
 	opened                time.Time
 	human, trigger        string
@@ -277,16 +278,21 @@ func (r *Registry) OpenCodexPipe(ctx context.Context, pid int, t3 string) *Codex
 		return p
 	}
 	if t3 != "" {
-		// Shared T3 hosts keep other writer locks open. Wait for call metadata when the lock is ambiguous.
-		if candidates[previous] {
-			p.thread = previous
-		} else if previous.id == "" && len(files.locks) == 1 {
-			p.thread = candidates.match("", "")
-		}
+		// Codex locks a thread before starting its pipe, so the only lock left over from other threads names this one.
+		// A second pipe for a T3 thread can belong to a subagent, which inherits the ID. Only a call tells them apart.
+		shared := false
 		for _, sibling := range r.codex {
-			if sibling.thread.id == p.thread.id && (sibling.t3 != t3 || sibling.thread.home != p.thread.home) {
-				p.thread = threadLock{}
-			}
+			shared = shared || sibling.parent == parent && sibling.t3 == t3
+			maps.DeleteFunc(candidates, func(lock threadLock, _ bool) bool {
+				return lock.id == sibling.thread.id && (sibling.t3 != t3 || sibling.thread.home != lock.home)
+			})
+		}
+		switch {
+		case shared:
+		case candidates[previous]:
+			p.thread = previous
+		case len(candidates) == 1:
+			p.thread = candidates.match("", "")
 		}
 		r.codex[pid] = p
 		return p
@@ -382,13 +388,21 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 		return Session{}, os.ErrNotExist
 	}
 	if id != "" {
-		if p.t3 != "" && p.thread.id != "" && p.thread.id != id {
+		if p.proven && p.thread.id != id {
 			r.mu.Unlock()
 			return Session{}, os.ErrNotExist
 		}
-		match := locks.match(p.thread.home, id)
+		home := p.thread.home
+		if p.t3 != "" && !p.proven {
+			home = ""
+		}
+		match := locks.match(home, id)
 		if match.home != "" {
 			for _, sibling := range r.codex {
+				// A call names its thread, so it corrects what a T3 pipe inferred from the locks.
+				if p.t3 != "" && sibling != p && sibling.t3 != "" && !sibling.proven && sibling.thread.id == id {
+					sibling.thread = threadLock{}
+				}
 				if sibling.thread.id == id && (sibling.thread.home != match.home || sibling.t3 != p.t3) {
 					r.mu.Unlock()
 					return Session{}, os.ErrNotExist
@@ -398,6 +412,7 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 				}
 			}
 			p.thread = match
+			p.proven = p.t3 != ""
 		}
 	}
 	home, thread := p.thread.home, p.thread.id
@@ -447,6 +462,8 @@ func (p *CodexPipe) session(ctx context.Context, id string, fresh bool) (Session
 			p.offset = 0
 			p.turn = ""
 			p.status = "idle"
+			p.human, p.pendingHuman, p.trigger = "", "", ""
+			p.input = [32]byte{}
 		}
 	}
 	if s.Name == "" {
@@ -514,13 +531,20 @@ func (p *CodexPipe) readStatus(ctx context.Context, home, thread string) {
 		line, err := reader.ReadSlice('\n')
 		n := int64(len(line))
 		oversized := errors.Is(err, bufio.ErrBufferFull)
-		var head []byte
+		var head, prompt []byte
 		if oversized {
 			head = bytes.Clone(line[:min(len(line), 512)])
+			// An attached image can make a T3 prompt this long, and only the prompt shows whether a human sent it.
+			if p.t3 != "" && p.trigger == "user" && bytes.Contains(head, []byte(`"role":"user"`)) {
+				prompt = bytes.Clone(line)
+			}
 		}
 		for errors.Is(err, bufio.ErrBufferFull) {
 			line, err = reader.ReadSlice('\n')
 			n += int64(len(line))
+			if prompt != nil {
+				prompt = append(prompt, line...)
+			}
 		}
 		if err != nil {
 			// A prompt can start before its MCP pipe. Only the still-open turn counts on replay.
@@ -530,6 +554,9 @@ func (p *CodexPipe) readStatus(ctx context.Context, home, thread string) {
 			return
 		}
 		p.offset += n
+		if prompt != nil {
+			line, oversized = prompt, false
+		}
 		if oversized {
 			// A long final answer cannot be parsed, but its turn still ended.
 			if bytes.Contains(head, []byte(`"type":"task_complete"`)) || bytes.Contains(head, []byte(`"type":"turn_aborted"`)) {
@@ -601,26 +628,25 @@ func (p *CodexPipe) readPrompt(content json.RawMessage) {
 		return
 	}
 	text := parts[0].Text
-	if p.t3 != "" && (strings.HasPrefix(text, "# AGENTS.md instructions for ") || strings.HasPrefix(text, "<environment_context>")) {
-		return
+	noted := false
+	if p.t3 != "" {
+		if strings.HasPrefix(text, "# AGENTS.md instructions for ") || strings.HasPrefix(text, "<environment_context>") {
+			return
+		}
+		text = t3Prompt(text)
+		if noted = T3SenderNoted(text); noted {
+			_, text, _ = strings.Cut(text, "\n\n")
+		}
 	}
-	if p.input != ([32]byte{}) || len(parts) != 1 {
+	if p.input != ([32]byte{}) {
 		p.trigger = ""
 		return
 	}
-	if p.t3 != "" && T3SenderNoted(text) {
-		i := strings.Index(text, "\n\n<cross-session-message")
-		if i < 0 {
-			p.trigger = ""
-			return
-		}
-		text = text[i+2:]
-	}
-	if strings.HasPrefix(text, "<cross-session-message") {
+	if len(parts) == 1 && strings.HasPrefix(text, peerEnvelope) {
 		p.input = sha256.Sum256([]byte(text))
 		return
 	}
-	if p.t3 != "" && p.trigger == "user" && HumanPrompt(text) {
+	if p.t3 != "" && p.trigger == "user" && !noted && HumanPrompt(text) {
 		if p.history {
 			p.pendingHuman = p.turn
 		} else {

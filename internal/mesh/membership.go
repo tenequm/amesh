@@ -290,20 +290,25 @@ func (b *Backend) Connect(ctx context.Context, s registry.Session) (io.Closer, e
 	}
 	key := s.MeshKey()
 	m := b.members[key]
-	// Resolving a Codex pipe calls back into the mesh. Its writer owns the binding until close.
-	if s.T3ThreadID != "" && m.session.Codex && m.pipes > 0 && (!s.Codex || s.SessionID != m.session.SessionID || s.ConfigDir != m.session.ConfigDir) {
-		return nil, errors.New("T3 thread already hosted by another Codex pipe")
+	// A session reparented out of a T3 thread passes the ancestry check, so a running holder keeps the thread.
+	// Only T3 Code starts agy with a thread's arguments, so there the newest process takes it.
+	running := false
+	switch {
+	case s.T3ThreadID == "" || s.Agy || m.session.Agy:
+	case m.session.Codex:
+		// Resolving a Codex pipe calls back into the mesh, so its open pipe stands in for it.
+		running = m.pipes > 0 && (!s.Codex || s.SessionID != m.session.SessionID || s.ConfigDir != m.session.ConfigDir)
+	case m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero():
+		holder, err := b.sessions.Resolve(ctx, m.session.PID)
+		running = err == nil && holder.Key == m.session.Key
 	}
-	if s.T3ThreadID != "" && !s.Agy && !m.session.Agy && !m.session.Codex && m.session.T3ThreadID == s.T3ThreadID && m.session.Key != s.Key && m.idleSince.IsZero() {
-		// A reparented session passes the ancestry check, so a running Claude holder keeps the thread.
-		if holder, err := b.sessions.Resolve(ctx, m.session.PID); err == nil && holder.Key == m.session.Key {
-			if s.Codex {
-				return nil, errors.New("T3 thread already hosted by another process")
-			}
-			s.T3ThreadID = ""
-			key = s.MeshKey()
-			m = b.members[key]
+	if running {
+		if s.Codex {
+			return nil, errors.New("T3 thread already hosted by another session")
 		}
+		s.T3ThreadID = ""
+		key = s.MeshKey()
+		m = b.members[key]
 	}
 	if m.session.T3ThreadID == "" && m.session.Threaded() && (m.session.Codex != s.Codex || m.session.Agy != s.Agy || m.session.SessionID != s.SessionID) || m.session.PID != 0 && m.session.T3ThreadID != s.T3ThreadID {
 		return nil, errors.New("thread key collision")

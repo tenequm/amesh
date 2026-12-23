@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -404,6 +405,9 @@ func TestCodexT3Turns(t *testing.T) {
 		{"unprefixed envelope", "user", input, false, true, false},
 		{"steer", "agent", note + input, false, false, true},
 		{"handoff", "user", "history\n\nUser message:\n" + note + input, false, true, false},
+		{"handoff quoting an older message", "user", "history\n\n<cross-session-message>\nold\n</cross-session-message>\n\nUser message:\n" + note + input, false, true, false},
+		{"unprefixed handoff", "user", "history\n\nUser message:\n" + input, false, true, false},
+		{"human handoff", "user", "history\n\nUser message:\ncontinue", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replies := 0
@@ -432,4 +436,129 @@ func TestCodexT3Turns(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCodexT3ImagePrompt(t *testing.T) {
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(home, "sessions", "rollout-one.jsonl")
+	for _, size := range []int{1, 300 << 10} {
+		for text, human := range map[string]bool{"look at this": true, "[T3 Code: sent by another thread.]\n\nlook": false} {
+			p := CodexPipe{t3: "thread-one", rollout: file}
+			raw, _ := json.Marshal(text)
+			rows := `{"type":"event_msg","payload":{"type":"task_started","turn_id":"turn","turn_attribution":{"turn_trigger":"user"}}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":` + string(raw) + `},{"type":"input_image","image_url":"data:image/png;base64,` + strings.Repeat("A", size) + `"}]}}
+`
+			if err := os.WriteFile(file, []byte(rows), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p.readStatus(t.Context(), home, "one")
+			if (p.human == "turn") != human {
+				t.Fatal("wrong human turn", size, text, p.human)
+			}
+		}
+	}
+}
+
+func TestCodexT3PipeBinding(t *testing.T) {
+	type host struct {
+		*Registry
+		home string
+		lock func() string
+		open func(string) *CodexPipe
+	}
+	start := func(t *testing.T) host {
+		t.Helper()
+		home := t.TempDir()
+		dir := filepath.Join(home, writerLocks)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := New(nil, home)
+		r.command = func(pid int) (string, []string, error) {
+			if pid == os.Getpid() {
+				return "/bin/codex", []string{"app-server", "-c", "thread_unload_delay_secs=0"}, nil
+			}
+			return "/bin/other", nil, nil
+		}
+		return host{r, home, func() string {
+			t.Helper()
+			id := uuid.NewString()
+			f, err := os.Create(filepath.Join(dir, id+".lock"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { f.Close() })
+			if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, func(t3 string) *CodexPipe {
+			t.Helper()
+			cmd := exec.CommandContext(t.Context(), "sleep", "300")
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+			p := r.OpenCodexPipe(t.Context(), cmd.Process.Pid, t3)
+			if p == nil {
+				t.Fatal("missing pipe", t3)
+			}
+			t.Cleanup(p.Close)
+			return p
+		}}
+	}
+	want := func(t *testing.T, p *CodexPipe, call, thread string) {
+		t.Helper()
+		if s, err := p.Session(t.Context(), call); err != nil || s.SessionID != thread || s.T3ThreadID != p.t3 {
+			t.Fatal("wrong binding", s, err)
+		}
+	}
+	unbound := func(t *testing.T, p *CodexPipe) {
+		t.Helper()
+		if s, err := p.Session(t.Context(), ""); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("bound without proof", s, err)
+		}
+	}
+	t.Run("second thread before its first call", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		first := h.open("one")
+		two := h.lock()
+		second := h.open("two")
+		want(t, first, "", one)
+		want(t, second, "", two)
+	})
+	t.Run("subagent", func(t *testing.T) {
+		h := start(t)
+		one := h.lock()
+		first := h.open("one")
+		h.CodexResume = func(string) (string, string) { return h.home, one }
+		h.lock()
+		unbound(t, h.open("one"))
+		want(t, first, "", one)
+	})
+	t.Run("replaced thread", func(t *testing.T) {
+		h := start(t)
+		old, current := h.lock(), h.lock()
+		h.CodexResume = func(string) (string, string) { return h.home, old }
+		p := h.open("one")
+		want(t, p, current, current)
+		if _, err := p.Session(t.Context(), old); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("a proven pipe switched threads", err)
+		}
+	})
+	t.Run("sibling guessed the thread", func(t *testing.T) {
+		h := start(t)
+		first := h.open("one")
+		one := h.lock()
+		second := h.open("two")
+		want(t, first, one, one)
+		unbound(t, second)
+		two := h.lock()
+		want(t, second, two, two)
+		want(t, first, "", one)
+	})
 }
